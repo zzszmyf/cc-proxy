@@ -120,6 +120,10 @@ cc-proxy start|stop|restart  # Control macOS LaunchAgent service
 npm test
 ```
 
+## Roadmap & Design Docs
+
+- [Architecture, Industry Research & Optimization Roadmap](./docs/architecture-and-optimization.md) — Prompt-cache-aware routing, long-session governance, cold-cache pruning, and `v1.1`–`v1.3` plans.
+
 ## License
 
 [MIT](./LICENSE)
