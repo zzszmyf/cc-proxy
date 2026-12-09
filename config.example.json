@@ -1,0 +1,51 @@
+{
+  "host": "127.0.0.1",
+  "port": 18789,
+  "notifyOnFailover": true,
+  "ttfbTimeoutMs": 300000,
+  "cooldown429Sec": [120, 300, 900, 1800],
+  "cooldown5xxSec": [30, 60, 180],
+  "upstreams": [
+    {
+      "id": "opencode-go",
+      "label": "OpenCode Go",
+      "priority": 1,
+      "enabled": true,
+      "ttfbTimeoutMs": 60000,
+      "baseUrl": "https://opencode.ai/inference/anthropic",
+      "auth": {
+        "type": "command",
+        "command": "~/.local/share/opencode-console/cli/opencode-console",
+        "args": ["token", "--json"],
+        "header": "x-api-key"
+      },
+      "passthroughUnknownModel": true,
+      "failoverOnUnsupported": true,
+      "ensureSessionHeader": true,
+      "extraHeaders": {
+        "x-opencode-plugin": "opencode-console/0.1.17"
+      }
+    },
+    {
+      "id": "deepseek-official",
+      "label": "DeepSeek Official API",
+      "priority": 2,
+      "enabled": true,
+      "baseUrl": "https://api.deepseek.com/anthropic",
+      "auth": {
+        "type": "env",
+        "envVar": "DEEPSEEK_API_KEY",
+        "header": "bearer"
+      },
+      "stripHeaderPrefixes": ["x-opencode-"],
+      "modelMap": {
+        "opencode-go/deepseek-v4.1-flash": "deepseek-flash[1m]",
+        "opencode-go/deepseek-v4-flash": "deepseek-flash[1m]",
+        "deepseek-v4.1-flash-free": "deepseek-flash[1m]",
+        "opencode-go/deepseek-v4-pro": "deepseek-v4-pro",
+        "opencode-go/claude-haiku-5-5": "deepseek-flash"
+      },
+      "fallbackModel": "deepseek-flash[1m]"
+    }
+  ]
+}

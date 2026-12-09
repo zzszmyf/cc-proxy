@@ -1,0 +1,31 @@
+{
+  "name": "cc-proxy",
+  "version": "1.0.0",
+  "description": "Zero-dependency local Anthropic Messages failover proxy for Claude Code with automatic rate-limit switching, model ID rewriting, gzip support, and cooldown auto-recovery.",
+  "type": "module",
+  "license": "MIT",
+  "author": "zzszmyf",
+  "keywords": [
+    "claude-code",
+    "anthropic",
+    "deepseek",
+    "opencode",
+    "failover",
+    "rate-limit",
+    "reverse-proxy"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zzszmyf/cc-proxy.git"
+  },
+  "bin": {
+    "cc-proxy": "./bin/cc-proxy.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node --use-env-proxy src/server.mjs",
+    "test": "node --test test/proxy.test.mjs"
+  }
+}
