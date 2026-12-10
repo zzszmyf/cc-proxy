@@ -272,17 +272,29 @@ Measured back-to-back on identical Claude Code workloads during weekday peak (`2
 
 ---
 
-## 6. References
+## 6. Theoretical Lineage & References
+
+### 6.1 Algorithm-to-Paper Mapping
+
+| cc-proxy v2.1 Component | Core Theoretical Papers | How It Maps to Our Design |
+| :--- | :--- | :--- |
+| **Step 1: Fast-Loop Warm-Cache Lock** (`idle < 300s`) | [ArXiv:2609.28919](https://export.arxiv.org/pdf/2609.28919) (2026)<br>[NVIDIA Dynamo](https://docs.dynamo.nvidia.com/dynamo/zh-CN/v1.0.1/blog/agentic-inference) (2025/2026) | Proves mid-session switching breaks warm KV caches (requiring 8–291 turns to break even) and 17%–27% of real turns occur after >5-minute pauses — justifying locking warm sessions and only routing at session start, cold turns, or side-lanes. |
+| **Step 2 & 3: Best Cash Pool $`C_{\text{cash}}^*`$ & Knapsack Density $`\rho_i`$** | [Chakrabarty, Zhou & Lukose (WWW 2008)](http://deeparnab.github.io/PUBS/CZL-conf.pdf)<br>[Qin et al. (ArXiv:2611.05835, 2026)](https://export.arxiv.org/pdf/2611.05835)<br>[Balseiro, Lu & Mirrokni (ICML 2023)](http://proceedings.mlr.press/v202/balseiro23a/balseiro23a.pdf) | Establishes threshold admission ($`\rho_i \ge \theta(t)`$) as optimal for online knapsack; formalizes budgeted LLM routing as Pathwise Bandits with Knapsacks with tail-cost protection (mapping to our $`P_{\text{break}}`$ penalty and warm-session reserve cap) and multi-constraint dual shadow pricing. |
+| **Step 4: 3-Window Asymmetric Discrete PID $`\theta(t)`$** | [Budget Pacing Guide (ArXiv:2503.06942, 2025)](https://arxiv.org/html/2503.06942v2)<br>[Fikioris, Sivan & Tardos (ArXiv:2604.08517, 2026)](https://export.arxiv.org/pdf/2604.08517)<br>Agarwal et al. (KDD 2014) · Conitzer et al. (OR 2022) | Formalizes PID budget pacing convergence and robustness, weighted time-bucket target curves, normalized tracking error, and anti-windup engineering for smooth quota consumption without early depletion. |
+
+### 6.2 Full Reference List
 
 - [Claude Code Prompt Caching Documentation](https://code.claude.com/docs/zh-CN/prompt-caching)
 - [DeepSeek API Docs — Claude Code Integration](https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/)
 - [OpenCode Console — Harnesses](https://opencode.ai/v2/docs/console/harnesses/)
 - [Control the Harness, Control the Cost: Routing and Governing AI Coding Agents in the Enterprise (ArXiv:2609.28919)](https://export.arxiv.org/pdf/2609.28919)
-- [Pathwise-Budgeted LLM Routing: Online Allocation with K-Bit Tail-Cost Learning (ArXiv:2611.05835)](https://export.arxiv.org/pdf/2611.05835)
+- [Pathwise-Budgeted LLM Routing: Online Allocation with K-Bit Tail-Cost Learning (Qin, Yu, Zhang & Zhang, ArXiv:2611.05835)](https://export.arxiv.org/pdf/2611.05835)
 - [Budget Constrained Bidding in Keyword Auctions and Online Knapsack Problems (Chakrabarty, Zhou & Lukose, WWW 2008)](http://deeparnab.github.io/PUBS/CZL-conf.pdf)
 - [A Practical Guide to Budget Pacing Algorithms in Digital Advertising (ArXiv:2503.06942)](https://arxiv.org/html/2503.06942v2)
 - [Learning vs. Optimizing Bidders in Budgeted Auctions (Fikioris, Sivan & Tardos, ArXiv:2604.08517)](https://export.arxiv.org/pdf/2604.08517)
 - [Online Resource Allocation / Dual Mirror Descent (Balseiro, Lu & Mirrokni, ICML 2023)](http://proceedings.mlr.press/v202/balseiro23a/balseiro23a.pdf)
+- Agarwal, Ghosh, Wei & You (KDD 2014) — *Budget Pacing for Targeted Online Advertisements at LinkedIn*
+- Conitzer, Kroer, Sodomka & Stier-Moses (Operations Research 2022) — *Multiplicative Pacing Equilibria in Auction Markets*
 - [Full-Stack Optimizations for Agentic Inference with Dynamo — NVIDIA](https://docs.dynamo.nvidia.com/dynamo/zh-CN/v1.0.1/blog/agentic-inference)
 - [tokenbiryani — Cache-aware pooling gateway for Claude accounts](https://github.com/Abhi-shekes/tokenbiryani)
 - [Free-Claude-Gateway — Sticky prompt-cache failover proxy](https://github.com/Hungvip69/Free-Claude-Gateway)
