@@ -486,3 +486,218 @@ test("7-Day Simulation: Knapsack+PID vs Naive Priority Failover (heavy over-quot
     `Expected Smart Go weekly quota utilization >= 85%, got ${smartHeavy.goWeekUtilPct}%`
   );
 });
+
+test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Official): peak->PAYG, off-peak->Go, sleep->DS + 7-day sim", () => {
+  // 1. Unit check: Weekday peak (Tue 10:30 CST) -> Go is 2x, PAYG is 1x -> automatically routes to opencode-payg!
+  const tuePeak = Date.UTC(2026, 11, 8, 2, 30, 0);
+  const ledger = new UsageLedger({
+    statePath: null,
+    nowFn: () => tuePeak,
+    monthlyQuotaUsd: 100,
+    paygPromoFactor: 0.4,
+  });
+  ledger.setQuotaPercentages({ weekPct: 20, fiveHourPct: 10, monthPct: 10 }, tuePeak);
+  const sched = new SmartScheduler(ledger, { nowFn: () => tuePeak, paygPromoFactor: 0.4 });
+  const pool3 = [
+    { id: "opencode-go", priority: 1, enabled: true },
+    { id: "opencode-payg", priority: 2, enabled: true },
+    { id: "deepseek-official", priority: 3, enabled: true },
+  ];
+
+  const decPeak = sched.decide({
+    readyUpstreams: pool3,
+    coolingUpstreams: [],
+    sessionKey: "ses_peak_arb",
+    bodyBytes: 25_000,
+    incomingModel: "opencode-go/deepseek-v4.1-flash",
+    nowMs: tuePeak,
+  });
+  assert.equal(decPeak.ordered[0].id, "opencode-payg");
+  assert.ok(decPeak.knapsack.rho < decPeak.pid.effectiveTheta);
+
+  // 2. Unit check: Weekday evening off-peak (Tue 20:00 CST) -> Go is 1x -> automatically packs into opencode-go!
+  const tueEvening = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const decOffPeak = sched.decide({
+    readyUpstreams: pool3,
+    coolingUpstreams: [],
+    sessionKey: "ses_evening_go",
+    bodyBytes: 25_000,
+    incomingModel: "opencode-go/deepseek-v4.1-flash",
+    nowMs: tueEvening,
+  });
+  assert.equal(decOffPeak.ordered[0].id, "opencode-go");
+
+  // 3. Unit check: Promo ends (paygPromoFactor = 1.0) -> PAYG is now more expensive than DS Peak -> stops routing to PAYG!
+  const schedNoPromo = new SmartScheduler(ledger, {
+    nowFn: () => tuePeak,
+    paygPromoFactor: 1.0,
+  });
+  const decNoPromo = schedNoPromo.decide({
+    readyUpstreams: pool3,
+    coolingUpstreams: [],
+    sessionKey: "ses_no_promo",
+    bodyBytes: 25_000,
+    incomingModel: "opencode-go/deepseek-v4.1-flash",
+    nowMs: tuePeak,
+  });
+  assert.notEqual(decNoPromo.ordered[0].id, "opencode-payg");
+
+  // 4. 7-Day Simulation comparing 2-Channel Naive vs 2-Channel Smart vs 3-Channel Smart
+  const weekStartMs = Date.UTC(2026, 11, 7, 0, 0, 0); // Mon 08:00 CST
+  const events = [];
+  for (let day = 0; day < 7; day++) {
+    const dayBase = weekStartMs + day * DAY_MS;
+    for (let s = 0; s < 75; s++) {
+      const sesStart = dayBase + (1.5 + (s / 75) * 11.5) * HOUR_MS; // 09:30..21:00 CST (mix of peak & off-peak!)
+      const sessionKey = `d${day}_int_${s}`;
+      for (let t = 0; t < 12; t++) {
+        const isFirst = t === 0;
+        events.push({
+          ts: sesStart + t * 30_000,
+          sessionKey,
+          bodyBytes: isFirst ? 14_000 : 75_000,
+          totalInput: 55_000,
+          output: 6_500,
+          hitRateGo: isFirst ? 0.1 : 0.75,
+          hitRatePayg: isFirst ? 0.1 : 0.78,
+          hitRateDs: isFirst ? 0.1 : 0.78,
+        });
+      }
+    }
+    for (let n = 0; n < 3; n++) {
+      const nightStart = dayBase + (16 + n * 0.1) * HOUR_MS; // 00:00 CST
+      const nightKey = `d${day}_night_${n}`;
+      for (let t = 0; t < 160; t++) {
+        const isFirst = t === 0;
+        events.push({
+          ts: nightStart + t * 80_000,
+          sessionKey: nightKey,
+          bodyBytes: isFirst ? 160_000 : 650_000,
+          totalInput: 320_000,
+          output: 3_000,
+          hitRateGo: isFirst ? 0.1 : 0.88,
+          hitRatePayg: isFirst ? 0.1 : 0.92,
+          hitRateDs: isFirst ? 0.1 : 0.985,
+        });
+      }
+    }
+  }
+  events.sort((a, b) => a.ts - b.ts);
+
+  function runPoolSim(mode, enablePayg) {
+    let now = weekStartMs;
+    const simLedger = new UsageLedger({
+      statePath: null,
+      nowFn: () => now,
+      monthlyQuotaUsd: 100,
+      paygPromoFactor: 0.4,
+    });
+    const simSched = new SmartScheduler(simLedger, {
+      nowFn: () => now,
+      defaultMode: mode,
+      paygPromoFactor: 0.4,
+    });
+    const activePool = enablePayg
+      ? pool3
+      : [pool3[0], pool3[2]];
+
+    let totalCashCny = 0;
+    let goHard429s = 0;
+    let goTokensServed = 0;
+    const lastProv = new Map();
+
+    for (const ev of events) {
+      now = ev.ts;
+      const q = simLedger.getGoQuotaSnapshot(now);
+      const goExhausted = q.fiveHour.remainingUsd <= 0.001 || q.week.remainingUsd <= 0.001;
+      const ready = goExhausted ? activePool.filter((u) => u.id !== "opencode-go") : activePool;
+      const cooling = goExhausted ? [pool3[0]] : [];
+
+      const dec = simSched.decide({
+        readyUpstreams: ready,
+        coolingUpstreams: cooling,
+        sessionKey: ev.sessionKey,
+        bodyBytes: ev.bodyBytes,
+        incomingModel: "opencode-go/deepseek-v4.1-flash",
+        nowMs: now,
+      });
+
+      let chosen = dec.ordered[0].id;
+      if (chosen === "opencode-go") {
+        const probeHit = Math.round(ev.totalInput * ev.hitRateGo);
+        const est = computeFlashCost(
+          {
+            cache_read_input_tokens: probeHit,
+            input_tokens: ev.totalInput - probeHit,
+            output_tokens: ev.output,
+          },
+          now
+        );
+        if (est.goQuotaUsd > q.fiveHour.remainingUsd || est.goQuotaUsd > q.week.remainingUsd) {
+          goHard429s += 1;
+          chosen = dec.ordered.find((u) => u.id !== "opencode-go").id;
+        }
+      }
+
+      const broke = Boolean(lastProv.get(ev.sessionKey) && lastProv.get(ev.sessionKey) !== chosen);
+      lastProv.set(ev.sessionKey, chosen);
+
+      const hr = broke
+        ? 0
+        : chosen === "opencode-go"
+          ? ev.hitRateGo
+          : chosen === "opencode-payg"
+            ? ev.hitRatePayg
+            : ev.hitRateDs;
+      const hitTokens = Math.round(ev.totalInput * hr);
+      const missTokens = ev.totalInput - hitTokens;
+
+      const c = simLedger.recordUsage(
+        chosen,
+        { cache_read_input_tokens: hitTokens, input_tokens: missTokens, output_tokens: ev.output },
+        now
+      );
+      simSched.recordServed(ev.sessionKey, chosen, ev.bodyBytes, now);
+
+      if (chosen === "opencode-go") {
+        goTokensServed += ev.totalInput + ev.output;
+      } else if (chosen === "opencode-payg") {
+        totalCashCny += c.paygCashCny;
+      } else {
+        totalCashCny += c.dsCashCny;
+      }
+    }
+
+    const finalQ = simLedger.getGoQuotaSnapshot(weekStartMs + 7 * DAY_MS - 1000);
+    return {
+      totalCashCny: Number(totalCashCny.toFixed(2)),
+      goWeekUtilPct: Number((finalQ.week.ratio * 100).toFixed(1)),
+      goTokensM: Number((goTokensServed / 1_000_000).toFixed(1)),
+      goHard429s,
+    };
+  }
+
+  const twoNaive = runPoolSim("auto", false);
+  const twoSmart = runPoolSim("smart", false);
+  const threeSmart = runPoolSim("smart", true);
+
+  console.log("\n=== 7-Day 3-Channel Arbitrage Simulation (Go + PAYG 60% off + DeepSeek Official) ===");
+  console.log("2-Ch Naive (Go -> DS):        ", twoNaive);
+  console.log("2-Ch Smart (Go + DS):         ", twoSmart);
+  console.log("3-Ch Smart (Go + PAYG + DS):  ", threeSmart);
+  const pctVsNaive = (((twoNaive.totalCashCny - threeSmart.totalCashCny) / twoNaive.totalCashCny) * 100).toFixed(1);
+  const pctVsTwo = (((twoSmart.totalCashCny - threeSmart.totalCashCny) / twoSmart.totalCashCny) * 100).toFixed(1);
+  console.log(
+    `3-Ch Smart saves ¥${(twoNaive.totalCashCny - threeSmart.totalCashCny).toFixed(2)} (${pctVsNaive}%) vs Naive, and ¥${(twoSmart.totalCashCny - threeSmart.totalCashCny).toFixed(2)} (${pctVsTwo}%) vs 2-Ch Smart; Go tokens served: ${twoNaive.goTokensM}M -> ${threeSmart.goTokensM}M\n`
+  );
+
+  assert.ok(
+    threeSmart.totalCashCny < twoSmart.totalCashCny,
+    `Expected 3-Ch cash (¥${threeSmart.totalCashCny}) < 2-Ch Smart cash (¥${twoSmart.totalCashCny})`
+  );
+  assert.ok(
+    threeSmart.goTokensM > twoSmart.goTokensM * 1.4,
+    `Expected 3-Ch Go tokens served (${threeSmart.goTokensM}M) to significantly exceed 2-Ch Smart (${twoSmart.goTokensM}M)`
+  );
+  assert.equal(threeSmart.goHard429s, 0);
+});

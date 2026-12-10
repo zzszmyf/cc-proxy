@@ -22,7 +22,7 @@ const WEEK_MS = 7 * DAY_MS;
 const FIVE_HOURS_MS = 5 * HOUR_MS;
 
 // Base off-peak Flash pricing (per 1M tokens)
-// Source: DeepSeek API Docs & OpenCode Go /v1/models (2026-12)
+// Source: DeepSeek API Docs, OpenCode Go /v1/models & OpenCode Console Models (2026-12)
 export const FLASH_PRICING = {
   // DeepSeek Official API (CNY per 1M tokens, off-peak; peak = 2x)
   deepseek: {
@@ -35,6 +35,15 @@ export const FLASH_PRICING = {
     inputHitUsd: 0.003,
     inputMissUsd: 0.15,
     outputUsd: 0.6,
+  },
+  // OpenCode Pay-as-you-go list price (USD per 1M tokens, flat 24/7 — no peak 2x!)
+  // Promo 60% off => promoFactor = 0.4 ($0.0024 / $0.12 / $0.48), plus 4.6% top-up fee
+  opencodePayg: {
+    inputHitUsd: 0.006,
+    inputMissUsd: 0.3,
+    outputUsd: 1.2,
+    defaultPromoFactor: 0.4,
+    defaultFeeMultiplier: 1.046,
   },
   usdToCny: 7.2,
 };
@@ -89,7 +98,12 @@ export function getTimePricingContext(nowMs = Date.now(), cnHolidays = []) {
  * Compute Flash cost in both DeepSeek cash (CNY) and OpenCode Go allowance (USD)
  * for a given token usage object at timestamp nowMs.
  */
-export function computeFlashCost(usage, nowMs = Date.now(), cnHolidays = []) {
+export function computeFlashCost(
+  usage,
+  nowMs = Date.now(),
+  cnHolidays = [],
+  paygOptions = {}
+) {
   const inputHit = Math.max(0, Number(usage?.cache_read_input_tokens || 0));
   const inputMiss = Math.max(
     0,
@@ -113,6 +127,25 @@ export function computeFlashCost(usage, nowMs = Date.now(), cnHolidays = []) {
         output * FLASH_PRICING.opencodeGo.outputUsd)) /
     1_000_000;
 
+  const promoFactor = Number(
+    paygOptions.paygPromoFactor ?? FLASH_PRICING.opencodePayg.defaultPromoFactor
+  );
+  const feeMult = Number(
+    paygOptions.paygFeeMultiplier ??
+      FLASH_PRICING.opencodePayg.defaultFeeMultiplier
+  );
+  const usdToCny = Number(paygOptions.usdToCny ?? FLASH_PRICING.usdToCny);
+
+  // OpenCode Pay-as-you-go is flat 24/7 (no peak multiplier)
+  const paygCashUsd =
+    (promoFactor *
+      feeMult *
+      (inputHit * FLASH_PRICING.opencodePayg.inputHitUsd +
+        inputMiss * FLASH_PRICING.opencodePayg.inputMissUsd +
+        output * FLASH_PRICING.opencodePayg.outputUsd)) /
+    1_000_000;
+  const paygCashCny = paygCashUsd * usdToCny;
+
   return {
     inputHit,
     inputMiss,
@@ -120,6 +153,8 @@ export function computeFlashCost(usage, nowMs = Date.now(), cnHolidays = []) {
     totalInput: inputHit + inputMiss,
     dsCashCny,
     goQuotaUsd,
+    paygCashUsd,
+    paygCashCny,
     goFactor: ctx.goFactor,
     dsFactor: ctx.dsFactor,
   };
@@ -222,7 +257,15 @@ export class UsageLedger {
       options.fiveHourQuotaUsd || this.monthlyQuotaUsd * 0.2
     );
     this.primaryId = options.primaryId || "opencode-go";
+    this.paygId = options.paygId || "opencode-payg";
     this.fallbackId = options.fallbackId || "deepseek-official";
+    this.paygPromoFactor = Number(
+      options.paygPromoFactor ?? FLASH_PRICING.opencodePayg.defaultPromoFactor
+    );
+    this.paygFeeMultiplier = Number(
+      options.paygFeeMultiplier ?? FLASH_PRICING.opencodePayg.defaultFeeMultiplier
+    );
+    this.usdToCny = Number(options.usdToCny ?? FLASH_PRICING.usdToCny);
 
     this._saveTimer = null;
     this.state = this._createInitialState(this.nowFn());
@@ -254,6 +297,8 @@ export class UsageLedger {
       todayDate: ctx.cstDateStr,
       today: {
         dsCashCny: 0,
+        paygCashUsd: 0,
+        paygCashCny: 0,
         goQuotaUsd: 0,
         requests: 0,
         cacheBreaks: 0,
@@ -261,6 +306,15 @@ export class UsageLedger {
       upstreams: {
         [this.primaryId]: {
           ewmaCacheHitRate: 0.88,
+          hitRateSamples: 0,
+          totalInputHit: 0,
+          totalInputMiss: 0,
+          totalOutput: 0,
+          totalQuotaUsd: 0,
+          totalCashCny: 0,
+        },
+        [this.paygId]: {
+          ewmaCacheHitRate: 0.9,
           hitRateSamples: 0,
           totalInputHit: 0,
           totalInputMiss: 0,
@@ -375,16 +429,25 @@ export class UsageLedger {
       this.state.todayDate = ctx.cstDateStr;
       this.state.today = {
         dsCashCny: 0,
+        paygCashUsd: 0,
+        paygCashCny: 0,
         goQuotaUsd: 0,
         requests: 0,
         cacheBreaks: 0,
       };
+    } else {
+      if (this.state.today.paygCashUsd === undefined) this.state.today.paygCashUsd = 0;
+      if (this.state.today.paygCashCny === undefined) this.state.today.paygCashCny = 0;
     }
   }
 
-  recordUsage(upstreamId, usage, nowMs = this.nowFn(), explicitGoAllowanceUsd = null) {
+  recordUsage(upstreamId, usage, nowMs = this.nowFn(), explicitCostUsd = null) {
     this.rollWindows(nowMs);
-    const cost = computeFlashCost(usage, nowMs, this.cnHolidays);
+    const cost = computeFlashCost(usage, nowMs, this.cnHolidays, {
+      paygPromoFactor: this.paygPromoFactor,
+      paygFeeMultiplier: this.paygFeeMultiplier,
+      usdToCny: this.usdToCny,
+    });
     const uStats = this._ensureUpstreamStats(upstreamId);
 
     uStats.totalInputHit += cost.inputHit;
@@ -404,10 +467,10 @@ export class UsageLedger {
 
     if (upstreamId === this.primaryId) {
       const goUsd =
-        explicitGoAllowanceUsd !== null &&
-        Number.isFinite(Number(explicitGoAllowanceUsd)) &&
-        Number(explicitGoAllowanceUsd) >= 0
-          ? Number(explicitGoAllowanceUsd)
+        explicitCostUsd !== null &&
+        Number.isFinite(Number(explicitCostUsd)) &&
+        Number(explicitCostUsd) >= 0
+          ? Number(explicitCostUsd)
           : cost.goQuotaUsd;
 
       if (goUsd > 0) {
@@ -417,6 +480,17 @@ export class UsageLedger {
         uStats.totalQuotaUsd += goUsd;
         this.state.today.goQuotaUsd += goUsd;
       }
+    } else if (upstreamId === this.paygId) {
+      const paygUsd =
+        explicitCostUsd !== null &&
+        Number.isFinite(Number(explicitCostUsd)) &&
+        Number(explicitCostUsd) >= 0
+          ? Number(explicitCostUsd) * this.paygFeeMultiplier
+          : cost.paygCashUsd;
+      const paygCny = paygUsd * this.usdToCny;
+      uStats.totalCashCny += paygCny;
+      this.state.today.paygCashUsd += paygUsd;
+      this.state.today.paygCashCny += paygCny;
     } else {
       uStats.totalCashCny += cost.dsCashCny;
       this.state.today.dsCashCny += cost.dsCashCny;

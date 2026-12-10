@@ -26,7 +26,8 @@ cc-proxy v2 (Node.js 22+, zero npm dependencies, native --use-env-proxy)
   - Tracks OpenCode Go's nested `5h` ($20), `week` ($50, Mon 08:00 CST reset), and `month` ($100) quotas with automatic calibration from `429` `resets in ...` messages.
   - Routes daytime interactive sessions to OpenCode Go (10x subscription leverage) while steering overnight/long-horizon high-cache sessions to DeepSeek Official off-peak (97%–99% KV cache, zero 5h rate-limit breaks).
   - Unifies `claude-haiku-5-5` / subagent requests onto `deepseek-v4.1-flash` to eliminate the 6.7x low-leverage quota leak.
-  - **7-day heavy workload simulation**: cuts cash spend by **31.5%** (¥92.86 → ¥63.59), achieves **98.4%** Go weekly utilization, and drops hard 429s from **2,798 → 0**.
+  - **3-Channel Cross-Period Arbitrage (optional `opencode-payg`)**: When OpenCode Pay-as-you-go's flat-rate 60% off promo is active, weekday peak traffic (`Go 2x`) automatically shifts to `opencode-payg` (`1x`), concentrating Go quota into `1x` off-peak hours (+71.5% Go interactive token yield) while overnight tasks stay on DeepSeek Official (97%–99% cache).
+  - **7-day heavy workload simulation**: **3-Channel Smart** cuts cash spend by **36.7%** vs. naive failover (¥180.99 → ¥114.62) and **19.9%** vs. 2-channel smart, hits **98.5%** Go weekly utilization, and drops hard 429s from **4,546 → 0**.
 - **Warm-cache session stickiness**: Locks active conversations (`idle < 300s`) to their upstream so PID adjustments never break warm prompt caches mid-session.
 - **Request-level seamless failover + Fake-200 SSE guard**: Buffers until the first valid non-error SSE frame before committing HTTP 200; retries the next upstream on `429`, `402`, `5xx`, TTFB timeout, or `HTTP 200 + event: error`.
 - **Zero-buffer SSE usage & cache telemetry**: Live EWMA prompt cache hit rate, token counters, peak/off-peak CST pricing ledger, and optional `dailyBudgetCny` macOS alert.

@@ -40,8 +40,9 @@ export function isInClockWindow(cstHour, cstMinute, startStr, endStr) {
 
 /**
  * Compute activity-weighted elapsed progress in [0, 1] between startMs and endMs.
- * Sleep hours get lower activity weight (0.25 vs 1.0) so the PID does not think
- * quota is "under-consumed" just because the user was asleep overnight.
+ * - Sleep hours get lower weight (0.15-0.25) so PID does not mistake sleeping for under-burn.
+ * - When OpenCode PAYG promo is active (3-channel mode), Go's 2x peak hours also get low weight
+ *   (0.2) because peak traffic should route to flat-rate PAYG while Go quota concentrates in 1x off-peak.
  */
 export function computeWeightedTimeProgress(
   startMs,
@@ -49,13 +50,12 @@ export function computeWeightedTimeProgress(
   nowMs,
   sleepStart = "23:30",
   sleepEnd = "08:30",
-  sleepWeight = 0.25
+  { sleepWeight = 0.25, peakWeight = 1.0 } = {}
 ) {
   if (nowMs <= startMs) return 0;
   if (nowMs >= endMs) return 1;
 
   const totalHours = Math.max(1, Math.ceil((endMs - startMs) / HOUR_MS));
-  // For multi-day windows, sample hourly (fast: <= 744 iterations for 31 days)
   let totalWeight = 0;
   let elapsedWeight = 0;
   for (let i = 0; i < totalHours; i++) {
@@ -63,13 +63,20 @@ export function computeWeightedTimeProgress(
     const slotEnd = Math.min(endMs, slotStart + HOUR_MS);
     const mid = (slotStart + slotEnd) / 2;
     const cst = new Date(mid + 8 * HOUR_MS);
-    const inSleep = isInClockWindow(
-      cst.getUTCHours(),
-      cst.getUTCMinutes(),
-      sleepStart,
-      sleepEnd
-    );
-    const w = ((slotEnd - slotStart) / HOUR_MS) * (inSleep ? sleepWeight : 1.0);
+    const cstDay = cst.getUTCDay();
+    const cstHour = cst.getUTCHours();
+    const cstMin = cst.getUTCMinutes();
+    const inSleep = isInClockWindow(cstHour, cstMin, sleepStart, sleepEnd);
+    const isGoPeak =
+      cstDay >= 1 &&
+      cstDay <= 5 &&
+      ((cstHour >= 9 && cstHour < 12) || (cstHour >= 14 && cstHour < 18));
+
+    let slotW = 1.0;
+    if (inSleep) slotW = sleepWeight;
+    else if (isGoPeak) slotW = peakWeight;
+
+    const w = ((slotEnd - slotStart) / HOUR_MS) * slotW;
     totalWeight += w;
     if (nowMs >= slotEnd) {
       elapsedWeight += w;
@@ -175,6 +182,7 @@ export class SmartScheduler {
     this.ledger = ledger;
     this.nowFn = options.nowFn || (() => Date.now());
     this.primaryId = options.primaryId || "opencode-go";
+    this.paygId = options.paygId || "opencode-payg";
     this.fallbackId = options.fallbackId || "deepseek-official";
 
     this.config = {
@@ -200,6 +208,19 @@ export class SmartScheduler {
           ? Number(options.dailyBudgetCny)
           : null,
       cnHolidays: options.cnHolidays || [],
+      paygPromoFactor: Number(
+        options.paygPromoFactor ??
+          ledger?.paygPromoFactor ??
+          FLASH_PRICING.opencodePayg.defaultPromoFactor
+      ),
+      paygFeeMultiplier: Number(
+        options.paygFeeMultiplier ??
+          ledger?.paygFeeMultiplier ??
+          FLASH_PRICING.opencodePayg.defaultFeeMultiplier
+      ),
+      usdToCny: Number(
+        options.usdToCny ?? ledger?.usdToCny ?? FLASH_PRICING.usdToCny
+      ),
     };
 
     this.mode = this.config.defaultMode; // smart | sleep | auto
@@ -302,7 +323,7 @@ export class SmartScheduler {
   /**
    * Evaluate the 3-window PID controller to obtain the live shadow-price threshold theta(t).
    */
-  evaluatePID(nowMs = this.nowFn(), { commit = false } = {}) {
+  evaluatePID(nowMs = this.nowFn(), { commit = false, paygArbitrage = false } = {}) {
     const quotas = this.ledger.getGoQuotaSnapshot(nowMs);
     const {
       sleepWindowStart,
@@ -315,20 +336,31 @@ export class SmartScheduler {
       expiryDrainRatio,
     } = this.config;
 
-    // Target progress for week & month (activity-weighted), fixed headroom for rolling 5h
+    // Keep target curve smooth across daytime peak (0.7) and off-peak active (1.0) so theta
+    // never dips lower at midnight than during daytime peak (which would invert Tier-2 vs Tier-3).
+    const weightOpts = paygArbitrage
+      ? { sleepWeight: 0.12, peakWeight: 0.7 }
+      : { sleepWeight: 0.25, peakWeight: 1.0 };
+
+    const effectiveBaseTheta = paygArbitrage
+      ? Math.min(baseThresholdCnyPerUsd, 3.8)
+      : baseThresholdCnyPerUsd;
+
     const weekTimeProg = computeWeightedTimeProgress(
       quotas.week.startMs,
       quotas.week.resetAtMs,
       nowMs,
       sleepWindowStart,
-      sleepWindowEnd
+      sleepWindowEnd,
+      weightOpts
     );
     const monthTimeProg = computeWeightedTimeProgress(
       quotas.month.startMs,
       quotas.month.resetAtMs,
       nowMs,
       sleepWindowStart,
-      sleepWindowEnd
+      sleepWindowEnd,
+      weightOpts
     );
 
     const target5h = fiveHourTargetRatio;
@@ -339,9 +371,9 @@ export class SmartScheduler {
     const errWeek = quotas.week.ratio - targetWeek;
     const errMonth = quotas.month.ratio - targetMonth;
 
-    const out5h = this.pids.fiveHour.update(err5h, baseThresholdCnyPerUsd, nowMs, { commit });
-    const outWeek = this.pids.week.update(errWeek, baseThresholdCnyPerUsd, nowMs, { commit });
-    const outMonth = this.pids.month.update(errMonth, baseThresholdCnyPerUsd, nowMs, { commit });
+    const out5h = this.pids.fiveHour.update(err5h, effectiveBaseTheta, nowMs, { commit });
+    const outWeek = this.pids.week.update(errWeek, effectiveBaseTheta, nowMs, { commit });
+    const outMonth = this.pids.month.update(errMonth, effectiveBaseTheta, nowMs, { commit });
 
     // Bottleneck fusion:
     // - If ANY window is over-burning (positive control delta), tighten immediately using the strictest window.
@@ -350,7 +382,7 @@ export class SmartScheduler {
     const maxPositiveDelta = Math.max(0, out5h.delta, outWeek.delta, outMonth.delta);
     let effectiveTheta =
       maxPositiveDelta > 0
-        ? clamp(baseThresholdCnyPerUsd + maxPositiveDelta, 0, 12)
+        ? clamp(effectiveBaseTheta + maxPositiveDelta, 0, 12)
         : outWeek.theta;
     let guardrail = "normal";
 
@@ -431,16 +463,21 @@ export class SmartScheduler {
   }
 
   /**
-   * Evaluate Knapsack value density rho_i (CNY saved on DeepSeek per $1 OpenCode Go quota).
+   * Evaluate Knapsack value density rho_i (CNY saved vs best cash overflow pool per $1 OpenCode Go quota).
    *
-   * Higher rho_i => better to pack into OpenCode Go.
-   * Lower rho_i  => better to run on DeepSeek Official (e.g. overnight long-horizon high-cache tasks).
+   * With 3 channels (Go + PAYG + DeepSeek Official):
+   * - Best cash overflow C_cash* = min(C_payg, C_ds):
+   *   - Weekday peak (Go 2x, DS 2x, PAYG 1x 60% off): C_cash* = C_payg (~¥3.62/M) -> rho_i drops to ~¥3.0/$
+   *     so Go automatically yields peak traffic to PAYG, doubling Go's effective monthly token capacity!
+   *   - Off-peak interactive (Go 1x): rho_i rises to ~¥6.0-6.7/$ -> packs into Go at 1x rate!
+   *   - Overnight long-horizon (97%-99% KV cache): C_cash* = C_ds with domestic stability & zero 5h cap.
    */
-  evaluateKnapsackDensity(features, nowMs = this.nowFn()) {
+  evaluateKnapsackDensity(features, nowMs = this.nowFn(), { paygAvailable = false } = {}) {
     const timeCtx = getTimePricingContext(nowMs, this.config.cnHolidays);
     const quotas = this.ledger.getGoQuotaSnapshot(nowMs);
     const hDs = clamp(this.ledger.getCacheHitRate(this.fallbackId), 0.5, 0.995);
     const hGo = clamp(this.ledger.getCacheHitRate(this.primaryId), 0.3, 0.995);
+    const hPayg = clamp(this.ledger.getCacheHitRate(this.paygId), 0.3, 0.995);
 
     const bodyBytes = Math.max(100, Number(features.bodyBytes || 4000));
     const estInputTokens = Math.max(
@@ -463,25 +500,25 @@ export class SmartScheduler {
         turns >= this.config.longSessionTurnsThreshold ||
         (inSleepWindow && estInputTokens >= 30_000));
 
-    // Expected cache hit fraction for this task profile
     let expectedDsHit;
     let expectedGoHit;
+    let expectedPaygHit;
     let horizonTurns;
 
     if (isSideLane || estInputTokens < 12_000) {
-      // Short / fresh / side-lane: mostly uncached input + output -> cache diff minimal
       expectedDsHit = 0.25;
       expectedGoHit = 0.25;
+      expectedPaygHit = 0.25;
       horizonTurns = 1;
     } else if (isLongHorizon) {
-      // Long-horizon / overnight: DeepSeek's 97%-99% KV cache shines
       expectedDsHit = hDs;
       expectedGoHit = Math.min(hGo, hDs);
+      expectedPaygHit = Math.min(hPayg, hDs);
       horizonTurns = inSleepWindow ? 40 : 18;
     } else {
-      // Normal interactive coding session
       expectedDsHit = Math.min(0.85, hDs);
       expectedGoHit = Math.min(0.82, hGo);
+      expectedPaygHit = Math.min(0.84, hPayg);
       horizonTurns = 6;
     }
 
@@ -489,8 +526,10 @@ export class SmartScheduler {
     const dsHit = estInputTokens * expectedDsHit;
     const goMiss = estInputTokens * (1 - expectedGoHit);
     const goHit = estInputTokens * expectedGoHit;
+    const paygMiss = estInputTokens * (1 - expectedPaygHit);
+    const paygHit = estInputTokens * expectedPaygHit;
 
-    // Single-turn DeepSeek cash cost (CNY) vs OpenCode Go quota weight (USD)
+    // 1. DeepSeek Official cash cost (CNY)
     const dsTurnCny =
       (timeCtx.dsFactor *
         (dsMiss * FLASH_PRICING.deepseek.inputMissCny +
@@ -498,6 +537,26 @@ export class SmartScheduler {
           estOutputTokens * FLASH_PRICING.deepseek.outputCny)) /
       1_000_000;
 
+    // 2. OpenCode Pay-as-you-go cash cost (CNY, flat 24/7 + 4.6% fee)
+    const paygTurnCny = paygAvailable
+      ? (this.config.paygPromoFactor *
+          this.config.paygFeeMultiplier *
+          this.config.usdToCny *
+          (paygMiss * FLASH_PRICING.opencodePayg.inputMissUsd +
+            paygHit * FLASH_PRICING.opencodePayg.inputHitUsd +
+            estOutputTokens * FLASH_PRICING.opencodePayg.outputUsd)) /
+        1_000_000
+      : Infinity;
+
+    // Pick best cash overflow pool (for overnight long-horizon, DeepSeek gets a 0.90 domestic-stability edge)
+    const dsEffectiveForCompare =
+      inSleepWindow && isLongHorizon ? dsTurnCny * 0.9 : dsTurnCny;
+    const usePaygAsBestCash =
+      paygAvailable && paygTurnCny < dsEffectiveForCompare;
+    const bestCashId = usePaygAsBestCash ? this.paygId : this.fallbackId;
+    const bestCashCny = usePaygAsBestCash ? paygTurnCny : dsTurnCny;
+
+    // 3. OpenCode Go quota weight (USD)
     const goTurnUsd =
       (timeCtx.goFactor *
         (goMiss * FLASH_PRICING.opencodeGo.inputMissUsd +
@@ -512,26 +571,27 @@ export class SmartScheduler {
       ? clamp(estHorizonGoUsd / rem5h, 0, 1)
       : clamp((estHorizonGoUsd / rem5h) * 0.25, 0, 0.5);
 
-    // One cold rebuild on DeepSeek costs full estInputTokens at uncached rate
     const coldRebuildCny =
       (timeCtx.dsFactor * estInputTokens * FLASH_PRICING.deepseek.inputMissCny) /
       1_000_000;
     const breakPenaltyPerTurnCny =
       (overflowRisk * coldRebuildCny) / Math.max(1, Math.min(horizonTurns, 10));
 
-    // Overnight sleep window bonus for DeepSeek (unattended tasks value zero-429 continuity)
     const continuityDiscount =
       inSleepWindow && isLongHorizon ? 0.65 : isLongHorizon ? 0.85 : 1.0;
 
     const netValueCny = Math.max(
       0,
-      (dsTurnCny - breakPenaltyPerTurnCny) * continuityDiscount
+      (bestCashCny - breakPenaltyPerTurnCny) * continuityDiscount
     );
     const rho = goTurnUsd > 0 ? netValueCny / goTurnUsd : 0;
 
     return {
       rho: Number(rho.toFixed(3)),
+      bestCashId,
+      bestCashCny: Number(bestCashCny.toFixed(5)),
       dsTurnCny: Number(dsTurnCny.toFixed(5)),
+      paygTurnCny: paygAvailable ? Number(paygTurnCny.toFixed(5)) : null,
       goTurnUsd: Number(goTurnUsd.toFixed(5)),
       isLongHorizon,
       inSleepWindow,
@@ -594,8 +654,13 @@ export class SmartScheduler {
     }
 
     const primary = readyMap.get(this.primaryId);
+    const payg = readyMap.get(this.paygId);
     const fallback = readyMap.get(this.fallbackId);
-    if (!primary || !fallback) {
+    const paygAvailable = Boolean(payg);
+    const paygArbitrage =
+      paygAvailable && this.config.paygPromoFactor <= 0.6;
+
+    if (!primary && !payg) {
       return {
         ordered: readyUpstreams,
         reason: "non_standard_pool_priority",
@@ -629,7 +694,7 @@ export class SmartScheduler {
     }
 
     // 2. EXPLICIT SLEEP MODE: route new/cold sessions straight to DeepSeek Official
-    if (mode === "sleep") {
+    if (mode === "sleep" && fallback) {
       const others = readyUpstreams.filter((u) => u.id !== fallback.id);
       const res = {
         ordered: [fallback, ...others],
@@ -645,8 +710,7 @@ export class SmartScheduler {
       return res;
     }
 
-    // 3. SMART MODE (Knapsack + 3-Window PID): evaluate decision point
-    const pid = this.evaluatePID(nowMs, { commit: true });
+    // 3. SMART MODE (3-Channel Cash Arbitrage + Online Knapsack + 3-Window PID)
     const isSideLane = Boolean(
       incomingModel && /haiku|mini|small|fast|subagent/i.test(incomingModel)
     );
@@ -656,19 +720,54 @@ export class SmartScheduler {
         isSideLane,
         sessionTurns: existing?.turns || 0,
       },
-      nowMs
+      nowMs,
+      { paygAvailable }
     );
 
+    const bestCash = readyMap.get(knapsack.bestCashId) || fallback || payg;
+
+    // If Go is cooling/unavailable, still pick the cheapest cash channel (PAYG in peak vs DS off-peak!)
+    if (!primary) {
+      const others = readyUpstreams.filter((u) => u.id !== bestCash.id);
+      const pid = this.evaluatePID(nowMs, { commit: false, paygArbitrage });
+      const reason = `go_cooling_best_cash:${bestCash.id}(ds=${knapsack.dsTurnCny},payg=${knapsack.paygTurnCny})`;
+      const res = {
+        ordered: [bestCash, ...others],
+        reason,
+        mode,
+        sessionKey,
+        knapsack,
+        pid,
+      };
+      this.lastDecision = { time: nowMs, chosen: bestCash.id, reason };
+      return res;
+    }
+
+    const pid = this.evaluatePID(nowMs, { commit: true, paygArbitrage });
     const admitGo = knapsack.rho >= pid.effectiveTheta;
-    const preferred = admitGo ? primary : fallback;
-    const others = readyUpstreams.filter((u) => u.id !== preferred.id);
+
+    let ordered;
+    let chosen;
+    if (admitGo) {
+      chosen = primary;
+      const tail = readyUpstreams.filter(
+        (u) => u.id !== primary.id && u.id !== bestCash?.id
+      );
+      ordered = bestCash ? [primary, bestCash, ...tail] : [primary, ...tail];
+    } else {
+      chosen = bestCash || primary;
+      const tail = readyUpstreams.filter(
+        (u) => u.id !== chosen.id && u.id !== primary.id
+      );
+      ordered = chosen.id === primary.id ? [primary, ...tail] : [chosen, ...tail, primary];
+    }
 
     const reason = admitGo
-      ? `knapsack_admit_go(rho=${knapsack.rho}>=theta=${pid.effectiveTheta},${pid.guardrail})`
-      : `knapsack_route_ds(rho=${knapsack.rho}<theta=${pid.effectiveTheta},${pid.guardrail})`;
+      ? `knapsack_admit_go(rho=${knapsack.rho}>=theta=${pid.effectiveTheta},bestCash=${knapsack.bestCashId},${pid.guardrail})`
+      : `knapsack_route_${chosen.id}(rho=${knapsack.rho}<theta=${pid.effectiveTheta},${pid.guardrail})`;
 
     const res = {
-      ordered: [preferred, ...others],
+      ordered,
       reason,
       mode,
       sessionKey,
@@ -677,7 +776,7 @@ export class SmartScheduler {
     };
     this.lastDecision = {
       time: nowMs,
-      chosen: preferred.id,
+      chosen: chosen.id,
       reason,
       rho: knapsack.rho,
       theta: pid.effectiveTheta,

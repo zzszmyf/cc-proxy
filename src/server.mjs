@@ -349,8 +349,12 @@ export class CCProxy {
 
     const schedCfg = this.config.scheduler || {};
     const primaryId = schedCfg.primaryId || this.config.upstreams[0]?.id || "opencode-go";
+    const paygId = schedCfg.paygId || "opencode-payg";
     const fallbackId =
-      schedCfg.fallbackId || this.config.upstreams[1]?.id || "deepseek-official";
+      schedCfg.fallbackId ||
+      this.config.upstreams.find((u) => u.id !== primaryId && u.id !== paygId)?.id ||
+      this.config.upstreams[1]?.id ||
+      "deepseek-official";
 
     if (!this.ledger) {
       this.ledger = new UsageLedger({
@@ -365,7 +369,11 @@ export class CCProxy {
         weekQuotaUsd: schedCfg.weekQuotaUsd,
         fiveHourQuotaUsd: schedCfg.fiveHourQuotaUsd,
         primaryId,
+        paygId,
         fallbackId,
+        paygPromoFactor: schedCfg.paygPromoFactor,
+        paygFeeMultiplier: schedCfg.paygFeeMultiplier,
+        usdToCny: schedCfg.usdToCny,
       });
     } else {
       this.ledger.cnHolidays = new Set(schedCfg.cnHolidays || []);
@@ -377,6 +385,12 @@ export class CCProxy {
       this.ledger.fiveHourQuotaUsd = Number(
         schedCfg.fiveHourQuotaUsd || this.ledger.monthlyQuotaUsd * 0.2
       );
+      if (schedCfg.paygPromoFactor !== undefined) {
+        this.ledger.paygPromoFactor = Number(schedCfg.paygPromoFactor);
+      }
+      if (schedCfg.paygFeeMultiplier !== undefined) {
+        this.ledger.paygFeeMultiplier = Number(schedCfg.paygFeeMultiplier);
+      }
     }
 
     const prevMode = this.scheduler?.mode;
@@ -390,11 +404,13 @@ export class CCProxy {
     this.scheduler = new SmartScheduler(this.ledger, {
       nowFn: this.nowFn,
       primaryId,
+      paygId,
       fallbackId,
       defaultMode,
       stickyTtlSec: schedCfg.stickyTtlSec,
       baseThresholdCnyPerUsd: schedCfg.baseThresholdCnyPerUsd,
       hardAdmitRatio: schedCfg.hardAdmitRatio,
+      fiveHourHardAdmitRatio: schedCfg.fiveHourHardAdmitRatio,
       expiryDrainHours: schedCfg.expiryDrainHours,
       expiryDrainRatio: schedCfg.expiryDrainRatio,
       targetCapRatio: schedCfg.targetCapRatio,
@@ -405,6 +421,9 @@ export class CCProxy {
       longSessionTurnsThreshold: schedCfg.longSessionTurnsThreshold,
       dailyBudgetCny: schedCfg.dailyBudgetCny,
       cnHolidays: schedCfg.cnHolidays || [],
+      paygPromoFactor: schedCfg.paygPromoFactor,
+      paygFeeMultiplier: schedCfg.paygFeeMultiplier,
+      usdToCny: schedCfg.usdToCny,
       pid5h: schedCfg.pid5h,
       pidWeek: schedCfg.pidWeek,
       pidMonth: schedCfg.pidMonth,
@@ -442,19 +461,18 @@ export class CCProxy {
     const budget = this.scheduler?.config?.dailyBudgetCny;
     if (!budget || budget <= 0) return;
     const snap = this.ledger.getSummary(this.nowFn());
-    if (
-      snap.today.dsCashCny >= budget &&
-      this.budgetNotifiedDate !== snap.todayDate
-    ) {
+    const totalCash =
+      Number(snap.today.dsCashCny || 0) + Number(snap.today.paygCashCny || 0);
+    if (totalCash >= budget && this.budgetNotifiedDate !== snap.todayDate) {
       this.budgetNotifiedDate = snap.todayDate;
       this.recordEvent({
         type: "daily_budget_alert",
-        spentCny: Number(snap.today.dsCashCny.toFixed(2)),
+        spentCny: Number(totalCash.toFixed(2)),
         budgetCny: budget,
       });
       this.maybeNotify(
         "cc-proxy 今日按量预算提醒",
-        `DeepSeek 官方今日已花费 ¥${snap.today.dsCashCny.toFixed(2)}（阈值 ¥${budget}）`,
+        `今日按量合计已花费 ¥${totalCash.toFixed(2)}（DS ¥${snap.today.dsCashCny.toFixed(2)} + PAYG ¥${(snap.today.paygCashCny || 0).toFixed(2)}，阈值 ¥${budget}）`,
         true
       );
     }

@@ -261,8 +261,12 @@ async function cmdStatus(asJson = false) {
 
     if (sched?.ledger?.today) {
       const td = sched.ledger.today;
+      const paygStr =
+        td.paygCashUsd > 0 || data.upstreams.some((u) => u.id === "opencode-payg" && u.state !== "disabled")
+          ? ` | PAYG=$${(td.paygCashUsd || 0).toFixed(4)}(¥${(td.paygCashCny || 0).toFixed(4)})`
+          : "";
       console.log(
-        `[Today ${sched.ledger.todayDate}] Go quota=$${td.goQuotaUsd.toFixed(4)} | DeepSeek cash=¥${td.dsCashCny.toFixed(4)} | reqs=${td.requests} | cache_breaks=${td.cacheBreaks}`
+        `[Today ${sched.ledger.todayDate}] Go quota=$${td.goQuotaUsd.toFixed(4)}${paygStr} | DeepSeek=¥${td.dsCashCny.toFixed(4)} | reqs=${td.requests} | cache_breaks=${td.cacheBreaks}`
       );
     }
 

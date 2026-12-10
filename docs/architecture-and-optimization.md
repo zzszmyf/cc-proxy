@@ -190,14 +190,18 @@ Sources verified live via official docs and `https://opencode.ai/inference/go/v1
 
 ### 5.4 7-Day Simulation Results (`test/scheduler.test.mjs`)
 
-Heavy developer workload exceeding Go's $50/week cap (daytime interactive coding + 3 nightly 160-turn long-horizon autonomous sessions, DeepSeek 98.5% vs Go 88% overnight cache hit):
+Heavy developer workload exceeding Go's $50/week cap (75 daytime interactive sessions/day spanning peak & off-peak + 3 nightly 160-turn long-horizon autonomous sessions, DeepSeek 98.5% vs Go 88% overnight cache hit):
 
-| Metric | Naive Priority Failover (`auto`) | Smart Knapsack + 3-Window PID (`smart`) | Improvement |
-| :--- | :--- | :--- | :--- |
-| **DeepSeek Official Cash Spend** | ¥92.86 | **¥63.59** | **-31.5% (-¥29.27/week)** |
-| **OpenCode Go Weekly Quota Util** | 100.0% ($50.00) | **98.4% ($49.18)** | Near-full utilization |
-| **Hard 429 Interruptions** | 2,798 | **0** | **-100%** |
-| **Mid-Session Cold Cache Penalty** | ¥0.08 | **¥0.00** | Zero cache breaks |
+| Strategy | Total Weekly Cash Spend | vs. Naive | Go Weekly Util | Go High-Value Tokens Served | Hard 429s |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **2-Ch Naive** (`Go -> DS`) | ¥180.99 | baseline | 100.0% | 710.4M *(bloated w/ overnight)* | 4,546 |
+| **2-Ch Smart** (`Go + DS`, Knapsack+PID) | ¥143.18 | **-20.9% (-¥37.81)** | 97.0% | 328.4M *(interactive)* | **0** |
+| **3-Ch Smart** (`Go + PAYG 60% off + DS`, **v2.1**) | **¥114.62** | **-36.7% (-¥66.37)** | **98.5%** | **563.2M (+71.5% vs 2-Ch Smart)** | **0** |
+
+**Why 3-Channel Smart beats 2-Channel Smart by another 19.9%**:
+- During weekday peak (`09:00–12:00`, `14:00–18:00 CST`), Go deducts `2x` allowance while OpenCode Pay-as-you-go (60% off promo) stays flat `1x` (~¥3.62/M output vs DeepSeek Peak ¥8.00/M).
+- The Knapsack objective $\rho_i = (C_{\text{cash}}^* - P_{\text{break}}) / W_i^{\text{Go}}$ automatically drops peak $\rho_i$ to `~¥3.01/$` (routing peak to PAYG) while lifting off-peak $\rho_i$ to `~¥6.04/$` (concentrating Go quota in `1x` off-peak hours), expanding Go's effective token yield by **+71.5%**!
+- When the 60% off promo ends (`paygPromoFactor = 1.0`), `C_payg > C_ds` automatically disables PAYG routing with zero code changes.
 
 ---
 
