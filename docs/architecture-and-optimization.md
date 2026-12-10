@@ -153,10 +153,10 @@ Sources verified live via official docs and `https://opencode.ai/inference/go/v1
 
 | Metric (per 1M tokens, DeepSeek V4.1 Flash) | DeepSeek Official (Off-Peak) | DeepSeek Official (Peak) | OpenCode Go Quota List Price (Off-Peak / Peak) | OpenCode Pay-as-you-go (Promo 60% off / List) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Input (Cache Hit)** | **¥0.02** (~$0.0028) | ¥0.04 (~$0.0056) | $0.003 / $0.006 (~¥0.022 / ¥0.043) | $0.0024 (~¥0.018*) / $0.006 |
-| **Input (Cache Miss)** | **¥1.00** (~$0.139) | ¥2.00 (~$0.278) | $0.15 / $0.30 (~¥1.08 / ¥2.16) | $0.12 (~¥0.90*) / $0.30 |
-| **Output** | **¥4.00** (~$0.556) | ¥8.00 (~$1.111) | $0.60 / $1.20 (~¥4.32 / ¥8.64) | $0.48 (~¥3.62*) / $1.20 |
-| **Effective Subscription Leverage** | Pay-as-you-go (no 5h/weekly cap; 2500 concurrency) | Same | **Go $10/mo -> $100 Flash quota (10% of list = 10x leverage)**; Go Plus $40/mo -> $200 | +4.6% + $0.31 credit top-up fee; promo may end |
+| **Input (Cache Hit)** | **¥0.02** (~`$0.0028`) | ¥0.04 (~`$0.0056`) | `$0.003` / `$0.006` (~¥0.022 / ¥0.043) | `$0.0024` (~¥0.018\*) / `$0.006` |
+| **Input (Cache Miss)** | **¥1.00** (~`$0.139`) | ¥2.00 (~`$0.278`) | `$0.15` / `$0.30` (~¥1.08 / ¥2.16) | `$0.12` (~¥0.90\*) / `$0.30` |
+| **Output** | **¥4.00** (~`$0.556`) | ¥8.00 (~`$1.111`) | `$0.60` / `$1.20` (~¥4.32 / ¥8.64) | `$0.48` (~¥3.62\*) / `$1.20` |
+| **Effective Subscription Leverage** | Pay-as-you-go (no 5h/weekly cap; 2500 concurrency) | Same | **Go `$10/mo` → `$100` Flash quota (10% of list = 10x leverage)**; Go Plus `$40/mo` → `$200` | +4.6% + `$0.31` credit top-up fee; promo may end |
 
 *\*Includes OpenCode Console's 4.6% payment processing fee at 1 USD ≈ 7.2 CNY.*
 
@@ -164,74 +164,95 @@ Sources verified live via official docs and `https://opencode.ai/inference/go/v1
 
 1. **Eliminate the 6.7x Low-Leverage Quota Leak (`claude-haiku-5-5` & `deepseek-v4-pro`)**:
    - All Go models draw from **one shared monthly percentage bar** (`usage / model_monthly_limit`).
-   - `deepseek-v4.1-flash` has a **$100/mo** allowance (10% effective cost), whereas `claude-haiku-5-5` and `deepseek-v4-pro` only have **$15/mo** (67% effective cost).
+   - `deepseek-v4.1-flash` has a **`$100/mo`** allowance (10% effective cost), whereas `claude-haiku-5-5` and `deepseek-v4-pro` only have **`$15/mo`** (67% effective cost).
    - Running Claude Code's default Haiku background/subagent tasks on `opencode-go/claude-haiku-5-5` burns **6.67x** as much shared Go percentage per dollar as Flash. Mapping all models to Flash immediately multiplies weekly Go token yield.
 2. **Why Overnight Long-Horizon Tasks Belong on DeepSeek Official**:
    - DeepSeek Official achieves **97%–99% KV cache hit rates** on continuous autonomous sessions.
-   - A 100-turn overnight session (10M input @ 98% hit + 150K output) costs only **¥1.00 (~$0.14)** off-peak on DeepSeek Official with zero 5h/weekly rate-limit risk.
-   - Running the same overnight job on OpenCode Go risks slamming the 5h 20% cap ($20) mid-sleep, forcing a mid-session failover that breaks the 99% cache (one 200K cold prefill costs ¥0.20 = 50 warm turns).
+   - A 100-turn overnight session (10M input @ 98% hit + 150K output) costs only **¥1.00 (~`$0.14`)** off-peak on DeepSeek Official with zero 5h/weekly rate-limit risk.
+   - Running the same overnight job on OpenCode Go risks slamming the 5h 20% cap (`$20`) mid-sleep, forcing a mid-session failover that breaks the 99% cache (one 200K cold prefill costs ¥0.20 = 50 warm turns).
 3. **Why Not Default to OpenCode Pay-as-you-go (Extra Usage)?**
-   - **Off-peak & overnight**: DeepSeek Official has near-identical unit price without the **4.6% + $0.31** top-up fee, direct domestic low-latency access, 97%–99% rock-solid KV cache, and zero promo-expiration surprise.
-   - **Weekday peak arbitrage (optional 3rd tier)**: While OpenCode's temporary **60% off** flat-rate promo ($0.12/$0.48) is active, it is ~55% cheaper than DeepSeek Official's 2x peak price (¥2/¥8). Users can optionally add OpenCode Pay-as-you-go as a dedicated peak-only upstream, while keeping DeepSeek Official for off-peak/overnight and post-promo safety.
+   - **Off-peak & overnight**: DeepSeek Official has near-identical unit price without the **4.6% + `$0.31`** top-up fee, direct domestic low-latency access, 97%–99% rock-solid KV cache, and zero promo-expiration surprise.
+   - **Weekday peak arbitrage (optional 3rd tier)**: While OpenCode's temporary **60% off** flat-rate promo (`$0.12` / `$0.48`) is active, it is ~55% cheaper than DeepSeek Official's 2x peak price (¥2 / ¥8). Users can optionally add OpenCode Pay-as-you-go as a dedicated peak-only upstream, while keeping DeepSeek Official for off-peak/overnight and post-promo safety.
 
 ### 5.3 Complete v2.1 Algorithm Specification: 3-Channel Online Knapsack + 3-Window PID
 
 Implementation lives in [`src/ledger.mjs`](../src/ledger.mjs) and [`src/scheduler.mjs`](../src/scheduler.mjs).
 
 #### Step 1 — Fast Loop: Warm-Cache Session Lock (Zero Cache Breaks)
+
 - Derive `sessionKey` from `x-claude-code-session-id` → `x-opencode-session` → `sha256(system + first_user_msg)`.
 - If `now - session.lastSeenAt < stickyTtlSec` (default `300s`) and the locked upstream is not cooling, **immediately reuse the locked upstream** without running Knapsack/PID. This guarantees DeepSeek's 97%–99.7% KV cache is never broken mid-conversation.
 - Routing decisions only run at **zero-break points**: new session start, post-idle cold turn (`idle >= 300s`), side-lane/subagent spawn, or hard failover (`429` / `5xx` / fake-200 SSE).
 
-#### Step 2 — Best Cash Overflow Selection ($C_{\text{cash}}^*$)
-For any decision point, compute the single-turn expected cash cost (CNY) of both pay-as-you-go pools using their **live EWMA measured KV cache hit rates** ($\hat{h}_{ds}$, $\hat{h}_{payg}$) sniffed from SSE `usage` frames:
+#### Step 2 — Best Cash Overflow Selection ($`C_{\text{cash}}^*`$)
 
-$$C_{ds}(i, t) = m_{ds}(t) \cdot \frac{\hat{I}_{miss}^{(ds)} \cdot 1.00 + \hat{I}_{hit}^{(ds)} \cdot 0.02 + \hat{O} \cdot 4.00}{10^6}$$
+For any decision point, compute the single-turn expected cash cost (CNY) of both pay-as-you-go pools using their **live EWMA measured KV cache hit rates** ($`\hat{h}_{ds}`$, $`\hat{h}_{payg}`$) sniffed from SSE `usage` frames:
 
-$$C_{payg}(i, t) = \text{promo} \cdot (1 + \text{fee}) \cdot \text{fx} \cdot \frac{\hat{I}_{miss}^{(payg)} \cdot 0.30 + \hat{I}_{hit}^{(payg)} \cdot 0.006 + \hat{O} \cdot 1.20}{10^6}$$
+```math
+C_{ds}(i, t) = m_{ds}(t) \cdot \frac{\hat{I}_{miss}^{(ds)} \cdot 1.00 + \hat{I}_{hit}^{(ds)} \cdot 0.02 + \hat{O} \cdot 4.00}{10^6}
+```
+
+```math
+C_{payg}(i, t) = \text{promo} \cdot (1 + \text{fee}) \cdot \text{fx} \cdot \frac{\hat{I}_{miss}^{(payg)} \cdot 0.30 + \hat{I}_{hit}^{(payg)} \cdot 0.006 + \hat{O} \cdot 1.20}{10^6}
+```
 
 where `promo = 0.4` (60% off), `fee = 0.046` (4.6% credit top-up fee), `fx = 7.2` CNY/USD, and `payg` has **no peak multiplier** (`1x` 24/7).
 
-- Pick the optimal cash overflow channel $u_{\text{cash}}^* = \arg\min(C_{payg}, C_{ds}^{\text{eff}})$ (with a `0.90` domestic-stability factor on $C_{ds}$ during overnight long-horizon runs):
+- Pick the optimal cash overflow channel $`u_{\text{cash}}^* = \arg\min(C_{payg}, C_{ds}^{\text{eff}})`$ (with a `0.90` domestic-stability factor on $`C_{ds}`$ during overnight long-horizon runs):
   - **Weekday peak (`09–12 / 14–18 CST`)**: `opencode-payg` wins (~51%–55% cheaper than DeepSeek 2x peak).
   - **Overnight / long-horizon**: `deepseek-official` wins (off-peak 0.5x + 99%+ KV cache + direct domestic latency).
-  - **When Go is cooling**: the scheduler still routes to $u_{\text{cash}}^*$ (PAYG during peak, DeepSeek off-peak) instead of blindly falling back to one provider.
-  - **When 60% off ends (`promo = 1.0`)**: $C_{payg} > C_{ds}$ everywhere, automatically disabling PAYG routing with zero code changes.
+  - **When Go is cooling**: the scheduler still routes to $`u_{\text{cash}}^*`$ (PAYG during peak, DeepSeek off-peak) instead of blindly falling back to one provider.
+  - **When 60% off ends (`promo = 1.0`)**: $`C_{payg} > C_{ds}`$ everywhere, automatically disabling PAYG routing with zero code changes.
 
-#### Step 3 — Online Knapsack Value Density ($\rho_i$)
+#### Step 3 — Online Knapsack Value Density ($`\rho_i`$)
+
 Compute how many CNY of optimal cash spend are saved per `$1` of OpenCode Go quota consumed:
 
-$$\rho_i = \frac{\max\!\left(0,\; C_{\text{cash}}^*(i, t) - P_{\text{break}}(i)\right) \cdot \gamma_{\text{continuity}}}{W_i^{\text{Go}}(t)}$$
+```math
+\rho_i = \frac{\max\left(0,\; C_{\text{cash}}^*(i, t) - P_{\text{break}}(i)\right) \cdot \gamma_{\text{continuity}}}{W_i^{\text{Go}}(t)}
+```
 
-- $W_i^{\text{Go}}(t) = m_{go}(t) \cdot (\hat{I}_{miss}^{(go)} \cdot 0.15 + \hat{I}_{hit}^{(go)} \cdot 0.003 + \hat{O} \cdot 0.60) / 10^6$
-- $P_{\text{break}}(i)$: expected cold-cache rebuild penalty if a long-horizon session risks overflowing the remaining `5h` Go cap.
-- $\gamma_{\text{continuity}} \in \{1.0 \text{ (interactive)},\; 0.85 \text{ (long daytime)},\; 0.65 \text{ (overnight sleep)}\}$.
+- $`W_i^{\text{Go}}(t) = m_{go}(t) \cdot (\hat{I}_{miss}^{(go)} \cdot 0.15 + \hat{I}_{hit}^{(go)} \cdot 0.003 + \hat{O} \cdot 0.60) / 10^6`$
+- $`P_{\text{break}}(i)`$: expected cold-cache rebuild penalty if a long-horizon session risks overflowing the remaining `5h` Go cap.
+- $`\gamma_{\text{continuity}} \in \{1.0\text{ (interactive)},\; 0.85\text{ (long daytime)},\; 0.65\text{ (overnight sleep)}\}`$.
 
 This naturally establishes a **strict 3-tier value density ordering** (no brittle if/else rules):
-1. **Tier 1 — Off-peak interactive (`Go 1x`)**: $\rho \approx \mathbf{¥6.04\text{–}6.67 / \$1\text{ Go}}$ → *packed into Go first*.
-2. **Tier 2 — Weekday peak interactive (`Go 2x` vs `PAYG 1x`)**: $\rho \approx \mathbf{¥3.01 / \$1\text{ Go}}$ → *overflows to PAYG when Go is tight; enters Go only if Tier 1 cannot fill the weekly cap*.
-3. **Tier 3 — Overnight long-horizon (`DS 99.5%` cache vs `Go 90%`)**: $\rho \approx \mathbf{¥2.3\text{–}2.6 / \$1\text{ Go}}$ → *stays on DeepSeek Official unless Go is about to expire unused*.
 
-#### Step 4 — 3-Window Asymmetric Discrete PID Shadow Price ($\theta(t)$)
+1. **Tier 1 — Off-peak interactive (`Go 1x`)**: $`\rho`$ ≈ **¥6.04–6.67 per `$1` Go** → *packed into Go first*.
+2. **Tier 2 — Weekday peak interactive (`Go 2x` vs `PAYG 1x`)**: $`\rho`$ ≈ **¥3.01 per `$1` Go** → *overflows to PAYG when Go is tight; enters Go only if Tier 1 cannot fill the weekly cap*.
+3. **Tier 3 — Overnight long-horizon (`DS 99.5%` cache vs `Go 90%`)**: $`\rho`$ ≈ **¥2.3–2.6 per `$1` Go** → *stays on DeepSeek Official unless Go is about to expire unused*.
+
+#### Step 4 — 3-Window Asymmetric Discrete PID Shadow Price ($`\theta(t)`$)
+
 Maintain independent PID controllers across `5h`, `week` (resets Mon 00:00 UTC / 08:00 CST), and `month`:
 
-$$e_k(t) = u_k(t) - \text{target}_k(t), \qquad \Delta\theta_k(t) = K_{p,\pm}\, e_k(t) + K_i\, I_k(t) + K_d\, D_k(t)$$
+```math
+e_k(t) = u_k(t) - \text{target}_k(t), \qquad \Delta\theta_k(t) = K_{p,\pm}\, e_k(t) + K_i\, I_k(t) + K_d\, D_k(t)
+```
 
-- **Activity-weighted target curve**: sleep hours weighted `0.12` (or `0.25` in 2-channel mode), weekday peak weighted `0.70`, off-peak active weighted `1.0`. Keeping peak weight `0.70` (not `0.20`) prevents midnight $\theta$ from dipping below daytime peak $\theta$, which would otherwise invert Tier 2 and Tier 3.
-- **Asymmetric proportional gain**: strong $K_p$ (`9`–`12`) on over-burn ($e_k > 0$) to prevent 429 cache breaks; gentler $K_{p,\text{neg}} = 0.45 K_p$ on under-burn ($e_k < 0$).
-- **Discrete anti-windup & step clamp**: per-event $\Delta t \le 0.5\text{h}$ (prevents overnight idle gaps from slamming integral windup), $|I_k| \le 0.8$, low-pass filtered derivative ($\alpha = 0.3$).
+- **Activity-weighted target curve**: sleep hours weighted `0.12` (or `0.25` in 2-channel mode), weekday peak weighted `0.70`, off-peak active weighted `1.0`. Keeping peak weight `0.70` (not `0.20`) prevents midnight $`\theta`$ from dipping below daytime peak $`\theta`$, which would otherwise invert Tier 2 and Tier 3.
+- **Asymmetric proportional gain**: strong $`K_p`$ (`9`–`12`) on over-burn ($`e_k > 0`$) to prevent 429 cache breaks; gentler $`K_{p,\text{neg}} = 0.45 K_p`$ on under-burn ($`e_k < 0`$).
+- **Discrete anti-windup & step clamp**: per-event $`\Delta t \le 0.5\text{h}`$ (prevents overnight idle gaps from slamming integral windup), $`|I_k| \le 0.8`$, low-pass filtered derivative ($`\alpha = 0.3`$).
 - **Bottleneck fusion**:
-  $$\theta(t) = \begin{cases} \text{clamp}\!\left(\theta_{\text{base}} + \max(0, \Delta\theta_{5h}, \Delta\theta_{\text{week}}, \Delta\theta_{\text{month}}),\; 0,\; 12\right), & \text{if any } \Delta\theta_k > 0 \\ \theta_{\text{week}}(t), & \text{otherwise (drain most urgent expiring window)} \end{cases}$$
+
+```math
+\theta(t) = \begin{cases}
+\text{clamp}\left(\theta_{\text{base}} + \max(0, \Delta\theta_{5h}, \Delta\theta_{\text{week}}, \Delta\theta_{\text{month}}),\; 0,\; 12\right), & \text{if any } \Delta\theta_k > 0 \\
+\theta_{\text{week}}(t), & \text{otherwise (drain expiring window)}
+\end{cases}
+```
+
 - **Dual guardrails**:
-  - **Warm-session protection cap**: if `week/month >= 98.5%` or `5h >= 95%`, set $\theta = 999$ (new sessions go to $u_{\text{cash}}^*$, reserving the last 1.5%–5% for already-warm Go sessions to finish cleanly).
-  - **Expiry drain**: if `< 12h` remain before weekly/monthly reset and `ratio < 92%` (`5h < 85%`), set $\theta = 0$ to consume expiring free quota completely.
-- **Admission rule**: Admit to `opencode-go` iff $\rho_i \ge \theta(t)$; otherwise route to $u_{\text{cash}}^*$ (with the remaining pools as ordered failover chain).
+  - **Warm-session protection cap**: if `week/month >= 98.5%` or `5h >= 95%`, set $`\theta = 999`$ (new sessions go to $`u_{\text{cash}}^*`$, reserving the last 1.5%–5% for already-warm Go sessions to finish cleanly).
+  - **Expiry drain**: if `< 12h` remain before weekly/monthly reset and `ratio < 92%` (`5h < 85%`), set $`\theta = 0`$ to consume expiring free quota completely.
+- **Admission rule**: Admit to `opencode-go` iff $`\rho_i \ge \theta(t)`$; otherwise route to $`u_{\text{cash}}^*`$ (with the remaining pools as ordered failover chain).
 - **Automatic 429 calibration**: parsing OpenCode Go 429 messages (`weekly, resets in 3d 20h`) immediately syncs window usage to `100%` and locks the exact reset timestamp.
 
 ### 5.4 7-Day Simulation & Live Benchmarks (`test/scheduler.test.mjs`)
 
 #### A. `$10/Week` Go Quota + Live-Measured Cache Hit Rates (All-In Cost Including Subscription)
-Workload: 30 daytime interactive sessions/day + 2 nightly 140-turn long-horizon sessions (~590M tokens/week; DeepSeek Official `99.5%` hit, OpenCode PAYG `92.8%` hit, OpenCode Go `90%` hit; OpenCode Go $10/mo amortized at `¥16.63/week`):
+
+Workload: 30 daytime interactive sessions/day + 2 nightly 140-turn long-horizon sessions (~590M tokens/week; DeepSeek Official `99.5%` hit, OpenCode PAYG `92.8%` hit, OpenCode Go `90%` hit; OpenCode Go `$10/mo` amortized at `¥16.63/week`):
 
 | Strategy | Pay-as-you-go Cash (PAYG + DS) | Go Sub Amortized | **All-In Weekly Total** | Savings vs. Pure DS Official | Go Util & Tokens | Hard 429s |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -241,6 +262,7 @@ Workload: 30 daytime interactive sessions/day + 2 nightly 140-turn long-horizon 
 | **3-Ch Smart** (`Go + PAYG + DS`, **v2.1**) | **¥45.44** *(¥20.10 + ¥25.34)* | ¥16.63 | **¥62.07** | **-41.7% (-¥44.43/wk ≈ ¥192/mo)** | **98.6% (202.2M, +170% vs 2-Ch)** | **0** |
 
 #### B. Live Production Telemetry Verification (Weekday Peak 11:30–11:39 CST, 2026-12-10)
+
 Measured back-to-back on identical Claude Code workloads during weekday peak (`2x` on DeepSeek Official):
 
 | Upstream | Requests | Measured KV Cache Hit | Tokens (Hit / Miss / Output) | Actual Peak Spend |
@@ -256,6 +278,11 @@ Measured back-to-back on identical Claude Code workloads during weekday peak (`2
 - [DeepSeek API Docs — Claude Code Integration](https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/)
 - [OpenCode Console — Harnesses](https://opencode.ai/v2/docs/console/harnesses/)
 - [Control the Harness, Control the Cost: Routing and Governing AI Coding Agents in the Enterprise (ArXiv:2609.28919)](https://export.arxiv.org/pdf/2609.28919)
+- [Pathwise-Budgeted LLM Routing: Online Allocation with K-Bit Tail-Cost Learning (ArXiv:2611.05835)](https://export.arxiv.org/pdf/2611.05835)
+- [Budget Constrained Bidding in Keyword Auctions and Online Knapsack Problems (Chakrabarty, Zhou & Lukose, WWW 2008)](http://deeparnab.github.io/PUBS/CZL-conf.pdf)
+- [A Practical Guide to Budget Pacing Algorithms in Digital Advertising (ArXiv:2503.06942)](https://arxiv.org/html/2503.06942v2)
+- [Learning vs. Optimizing Bidders in Budgeted Auctions (Fikioris, Sivan & Tardos, ArXiv:2604.08517)](https://export.arxiv.org/pdf/2604.08517)
+- [Online Resource Allocation / Dual Mirror Descent (Balseiro, Lu & Mirrokni, ICML 2023)](http://proceedings.mlr.press/v202/balseiro23a/balseiro23a.pdf)
 - [Full-Stack Optimizations for Agentic Inference with Dynamo — NVIDIA](https://docs.dynamo.nvidia.com/dynamo/zh-CN/v1.0.1/blog/agentic-inference)
 - [tokenbiryani — Cache-aware pooling gateway for Claude accounts](https://github.com/Abhi-shekes/tokenbiryani)
 - [Free-Claude-Gateway — Sticky prompt-cache failover proxy](https://github.com/Hungvip69/Free-Claude-Gateway)
