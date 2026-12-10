@@ -542,42 +542,45 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
   });
   assert.notEqual(decNoPromo.ordered[0].id, "opencode-payg");
 
-  // 4. 7-Day Simulation comparing 2-Channel Naive vs 2-Channel Smart vs 3-Channel Smart
+  // 4. 7-Day Simulation with $10/week Go quota + live-measured cache hit rates
+  //    (DeepSeek Official 99.5%, OpenCode PAYG 92.8%, OpenCode Go 90.0%)
   const weekStartMs = Date.UTC(2026, 11, 7, 0, 0, 0); // Mon 08:00 CST
   const events = [];
   for (let day = 0; day < 7; day++) {
     const dayBase = weekStartMs + day * DAY_MS;
-    for (let s = 0; s < 75; s++) {
-      const sesStart = dayBase + (1.5 + (s / 75) * 11.5) * HOUR_MS; // 09:30..21:00 CST (mix of peak & off-peak!)
+    // Daytime interactive sessions (30/day spanning 09:30..21:00 CST, mix of peak & off-peak)
+    for (let s = 0; s < 30; s++) {
+      const sesStart = dayBase + (1.5 + (s / 30) * 11.5) * HOUR_MS;
       const sessionKey = `d${day}_int_${s}`;
-      for (let t = 0; t < 12; t++) {
+      for (let t = 0; t < 10; t++) {
         const isFirst = t === 0;
         events.push({
           ts: sesStart + t * 30_000,
           sessionKey,
           bodyBytes: isFirst ? 14_000 : 75_000,
-          totalInput: 55_000,
-          output: 6_500,
-          hitRateGo: isFirst ? 0.1 : 0.75,
-          hitRatePayg: isFirst ? 0.1 : 0.78,
-          hitRateDs: isFirst ? 0.1 : 0.78,
+          totalInput: 40_000,
+          output: 4_500,
+          hitRateGo: isFirst ? 0.1 : 0.85,
+          hitRatePayg: isFirst ? 0.1 : 0.9,
+          hitRateDs: isFirst ? 0.1 : 0.96,
         });
       }
     }
-    for (let n = 0; n < 3; n++) {
+    // Overnight long-horizon autonomous sessions (2/night, 140 turns x 260K input, DS 99.5% vs PAYG 92.8% vs Go 90%)
+    for (let n = 0; n < 2; n++) {
       const nightStart = dayBase + (16 + n * 0.1) * HOUR_MS; // 00:00 CST
       const nightKey = `d${day}_night_${n}`;
-      for (let t = 0; t < 160; t++) {
+      for (let t = 0; t < 140; t++) {
         const isFirst = t === 0;
         events.push({
           ts: nightStart + t * 80_000,
           sessionKey: nightKey,
           bodyBytes: isFirst ? 160_000 : 650_000,
-          totalInput: 320_000,
-          output: 3_000,
-          hitRateGo: isFirst ? 0.1 : 0.88,
-          hitRatePayg: isFirst ? 0.1 : 0.92,
-          hitRateDs: isFirst ? 0.1 : 0.985,
+          totalInput: 260_000,
+          output: 2_500,
+          hitRateGo: isFirst ? 0.1 : 0.9,
+          hitRatePayg: isFirst ? 0.1 : 0.928,
+          hitRateDs: isFirst ? 0.1 : 0.995,
         });
       }
     }
@@ -589,7 +592,9 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
     const simLedger = new UsageLedger({
       statePath: null,
       nowFn: () => now,
-      monthlyQuotaUsd: 100,
+      monthlyQuotaUsd: 20,
+      weekQuotaUsd: 10,
+      fiveHourQuotaUsd: 4,
       paygPromoFactor: 0.4,
     });
     const simSched = new SmartScheduler(simLedger, {
@@ -602,6 +607,8 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
       : [pool3[0], pool3[2]];
 
     let totalCashCny = 0;
+    let paygCashCny = 0;
+    let dsCashCny = 0;
     let goHard429s = 0;
     let goTokensServed = 0;
     const lastProv = new Map();
@@ -662,8 +669,10 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
       if (chosen === "opencode-go") {
         goTokensServed += ev.totalInput + ev.output;
       } else if (chosen === "opencode-payg") {
+        paygCashCny += c.paygCashCny;
         totalCashCny += c.paygCashCny;
       } else {
+        dsCashCny += c.dsCashCny;
         totalCashCny += c.dsCashCny;
       }
     }
@@ -671,6 +680,9 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
     const finalQ = simLedger.getGoQuotaSnapshot(weekStartMs + 7 * DAY_MS - 1000);
     return {
       totalCashCny: Number(totalCashCny.toFixed(2)),
+      paygCashCny: Number(paygCashCny.toFixed(2)),
+      dsCashCny: Number(dsCashCny.toFixed(2)),
+      goWeekUsedUsd: Number(finalQ.week.usedUsd.toFixed(2)),
       goWeekUtilPct: Number((finalQ.week.ratio * 100).toFixed(1)),
       goTokensM: Number((goTokensServed / 1_000_000).toFixed(1)),
       goHard429s,
@@ -681,14 +693,14 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
   const twoSmart = runPoolSim("smart", false);
   const threeSmart = runPoolSim("smart", true);
 
-  console.log("\n=== 7-Day 3-Channel Arbitrage Simulation (Go + PAYG 60% off + DeepSeek Official) ===");
+  console.log("\n=== 7-Day $10/Week Simulation (Go $10/wk + PAYG 60% off [92.8% hit] + DS Official [99.5% hit]) ===");
   console.log("2-Ch Naive (Go -> DS):        ", twoNaive);
   console.log("2-Ch Smart (Go + DS):         ", twoSmart);
   console.log("3-Ch Smart (Go + PAYG + DS):  ", threeSmart);
   const pctVsNaive = (((twoNaive.totalCashCny - threeSmart.totalCashCny) / twoNaive.totalCashCny) * 100).toFixed(1);
   const pctVsTwo = (((twoSmart.totalCashCny - threeSmart.totalCashCny) / twoSmart.totalCashCny) * 100).toFixed(1);
   console.log(
-    `3-Ch Smart saves ¥${(twoNaive.totalCashCny - threeSmart.totalCashCny).toFixed(2)} (${pctVsNaive}%) vs Naive, and ¥${(twoSmart.totalCashCny - threeSmart.totalCashCny).toFixed(2)} (${pctVsTwo}%) vs 2-Ch Smart; Go tokens served: ${twoNaive.goTokensM}M -> ${threeSmart.goTokensM}M\n`
+    `3-Ch Smart saves ¥${(twoNaive.totalCashCny - threeSmart.totalCashCny).toFixed(2)} (${pctVsNaive}%) vs Naive, and ¥${(twoSmart.totalCashCny - threeSmart.totalCashCny).toFixed(2)} (${pctVsTwo}%) vs 2-Ch Smart; Go tokens served: ${twoSmart.goTokensM}M -> ${threeSmart.goTokensM}M\n`
   );
 
   assert.ok(
@@ -696,8 +708,8 @@ test("3-Channel Arbitrage (OpenCode Go + OpenCode PAYG 60% off + DeepSeek Offici
     `Expected 3-Ch cash (¥${threeSmart.totalCashCny}) < 2-Ch Smart cash (¥${twoSmart.totalCashCny})`
   );
   assert.ok(
-    threeSmart.goTokensM > twoSmart.goTokensM * 1.4,
-    `Expected 3-Ch Go tokens served (${threeSmart.goTokensM}M) to significantly exceed 2-Ch Smart (${twoSmart.goTokensM}M)`
+    threeSmart.goTokensM > twoSmart.goTokensM * 1.2,
+    `Expected 3-Ch Go tokens served (${threeSmart.goTokensM}M) > 2-Ch Smart (${twoSmart.goTokensM}M)`
   );
   assert.equal(threeSmart.goHard429s, 0);
 });

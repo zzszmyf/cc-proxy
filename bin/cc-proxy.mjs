@@ -468,6 +468,7 @@ function cmdLogs(follow) {
 async function cmdTestUpstream(targetId) {
   const { data: statusData } = await localRequest("GET", "/_cc_proxy/status");
   const prevPin = statusData.pinnedUpstreamId;
+  const prevMode = statusData.scheduler?.mode || "smart";
   const targets = targetId
     ? statusData.upstreams.filter((u) => u.id === targetId)
     : statusData.upstreams;
@@ -517,7 +518,11 @@ async function cmdTestUpstream(targetId) {
       }
     }
   } finally {
-    await localRequest("POST", "/_cc_proxy/pin", { id: prevPin || "auto" });
+    if (prevPin) {
+      await localRequest("POST", "/_cc_proxy/pin", { id: prevPin });
+    } else {
+      await localRequest("POST", "/_cc_proxy/mode", { mode: prevMode });
+    }
   }
 }
 
