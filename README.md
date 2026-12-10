@@ -1,8 +1,8 @@
 # cc-proxy
 
-Zero-dependency local Anthropic Messages failover proxy for **Claude Code** — built for seamless automatic account/provider switching on rate limits (e.g., **OpenCode Go → DeepSeek Official API**), with model ID rewriting, SSE streaming pass-through, gzip request decoding, and automatic cooldown recovery.
+Zero-dependency local Anthropic Messages **smart cost-optimal & failover proxy** for **Claude Code** — built for **maximum tokens at minimum spend** across **OpenCode Go + DeepSeek Official API** using an **All-Flash Online Knapsack + 3-Window PID Shadow-Price Controller**, warm-cache session stickiness, zero-buffer SSE usage telemetry, fake-200 guard, and automatic cooldown recovery.
 
-> 零依赖本地 Claude Code 限流自动切号代理：主力（如 OpenCode Go）触发 429/5xx 时，在同一次请求内无感切换至兜底上游（如 DeepSeek 官方 API），冷却结束后自动探活切回主力，支持实时手动切号而无需重启 Claude Code。
+> 零依赖本地 Claude Code 智能调度与限流切号代理：全 Flash **在线背包 + 三窗口 PID（5h / 周 / 月）影子价格控制 + 热缓存粘性锁**，平时吃满 OpenCode Go 1 折额度、深夜长程高缓存任务自动走 DeepSeek 官方闲时（97%–99% KV Cache + 0 次 429 断夜），实时统计缓存命中率与花费，支持不断流秒切。
 
 ---
 
@@ -12,21 +12,27 @@ Zero-dependency local Anthropic Messages failover proxy for **Claude Code** — 
 Claude Code (ANTHROPIC_BASE_URL=http://127.0.0.1:18789)
   │
   ▼
-cc-proxy (Node.js 22+, zero npm dependencies, native --use-env-proxy)
-  ├─ [Priority 1] OpenCode Go        (dynamic `opencode-console token --json` or static key)
-  │     └── 429 / 402 / 5xx / timeout ──► enters cooldown (respects Retry-After)
-  ├─ [Priority 2] DeepSeek Official  (auto model rewrite: opencode-go/* -> deepseek-flash[1m])
-  └─ [Priority N] Any additional Anthropic-compatible upstream account
+cc-proxy v2 (Node.js 22+, zero npm dependencies, native --use-env-proxy)
+  ├─ [Fast Loop]  Warm-Cache Session Lock (idle < 300s -> lock upstream, protect 97%-99% KV cache)
+  ├─ [Smart Mode] Online Knapsack rho_i vs 3-Window PID theta(t) (5h / week / month quotas)
+  │     ├─ High value density (daytime short/med interactive) ──► OpenCode Go (Flash, 10% eff. cost)
+  │     └─ Long-horizon / overnight / near-cap / 429 failover ──► DeepSeek Official (off-peak 0.5x + 99% cache)
+  └─ [Slow Loop]  Zero-buffer SSE usage sniffer -> live cache hit rate, spend ledger & 429 auto-calibration
 ```
 
 ## Features
 
-- **Request-level seamless failover**: Retries the next upstream *before* writing response bytes to Claude Code when `429`, `402`, `5xx`, or TTFB timeout occurs.
-- **Zero-cost half-open recovery**: Honors `Retry-After` headers (capped at 2h) or stepped backoff (`2m -> 5m -> 15m -> 30m`), then uses the next real request to probe recovery — no synthetic health-check token burn.
-- **Model ID mapping**: Rewrites model names per upstream (e.g., `opencode-go/deepseek-v4.1-flash` → `deepseek-flash[1m]`, `opencode-go/claude-haiku-5-5` → `deepseek-flash`), including `gzip` / `deflate` / `br`-compressed large JSON request bodies.
+- **All-Flash Online Knapsack + 3-Window PID Scheduler (`smart` mode)**:
+  - Tracks OpenCode Go's nested `5h` ($20), `week` ($50, Mon 08:00 CST reset), and `month` ($100) quotas with automatic calibration from `429` `resets in ...` messages.
+  - Routes daytime interactive sessions to OpenCode Go (10x subscription leverage) while steering overnight/long-horizon high-cache sessions to DeepSeek Official off-peak (97%–99% KV cache, zero 5h rate-limit breaks).
+  - Unifies `claude-haiku-5-5` / subagent requests onto `deepseek-v4.1-flash` to eliminate the 6.7x low-leverage quota leak.
+  - **7-day heavy workload simulation**: cuts cash spend by **31.5%** (¥92.86 → ¥63.59), achieves **98.4%** Go weekly utilization, and drops hard 429s from **2,798 → 0**.
+- **Warm-cache session stickiness**: Locks active conversations (`idle < 300s`) to their upstream so PID adjustments never break warm prompt caches mid-session.
+- **Request-level seamless failover + Fake-200 SSE guard**: Buffers until the first valid non-error SSE frame before committing HTTP 200; retries the next upstream on `429`, `402`, `5xx`, TTFB timeout, or `HTTP 200 + event: error`.
+- **Zero-buffer SSE usage & cache telemetry**: Live EWMA prompt cache hit rate, token counters, peak/off-peak CST pricing ledger, and optional `dailyBudgetCny` macOS alert.
+- **Model ID mapping + gzip decoding**: Rewrites model names per upstream (including `gzip` / `deflate` / `br`-compressed large JSON request bodies).
 - **Flexible auth providers**: Supports dynamic CLI token helpers (`command`, e.g., `opencode-console token --json` with expiry caching and automatic 401 refresh), `.env` files (`envFile`), environment variables (`env`), and static keys (`static`).
-- **Live control without restarting Claude Code**: Switch to a specific account (`cc-proxy pin <id>`), return to auto failover (`cc-proxy auto`), hot-reload config (`cc-proxy reload`), or inspect live status (`cc-proxy status`).
-- **macOS `launchd` & notifications**: One-command background service installation (`cc-proxy install-launchd`) and desktop notifications on failover/recovery.
+- **Live control without restarting Claude Code**: `cc-proxy mode smart|sleep|auto`, `cc-proxy sleep --until 08:30`, `cc-proxy quota set --week 50`, `cc-proxy pin <id>`, `cc-proxy reload`, and `cc-proxy status`.
 - **Zero dependencies**: Pure Node.js 22+ built-in modules (`node:http`, `node:zlib`, native `fetch` with `--use-env-proxy`).
 
 ---
@@ -102,14 +108,20 @@ In `~/.claude/settings.json` (note: Claude Code's `settings.json` `env` block ov
 ## CLI Commands
 
 ```bash
-cc-proxy status [--json]     # Show live mode, upstream health, cooldowns, and counters
-cc-proxy pin <id>            # Lock all traffic to one upstream (no Claude Code restart)
-cc-proxy auto                # Resume automatic rate-limit failover
-cc-proxy reset [id]          # Clear cooldowns and token caches immediately
-cc-proxy reload              # Hot-reload ~/.config/cc-proxy/config.json
-cc-proxy test [id]           # Send a minimal probe to verify each upstream
-cc-proxy logs [-f]           # Inspect proxy logs (macOS LaunchAgent)
-cc-proxy start|stop|restart  # Control macOS LaunchAgent service
+cc-proxy status [--json]              # Show 3-window quotas, PID theta, cache hit rates & spend
+cc-proxy mode <smart|sleep|auto> [--until HH:MM]
+                                      # Switch scheduler mode live (no Claude Code restart)
+cc-proxy sleep [--until 08:30]        # Overnight mode: route long tasks to DeepSeek Official off-peak
+cc-proxy smart                        # Enable All-Flash Knapsack + 3-Window PID scheduling
+cc-proxy quota set [--5h N] [--week N] [--month N]
+                                      # Manually calibrate OpenCode Go quota percentages
+cc-proxy pin <id>                     # Lock all traffic to one upstream (no Claude Code restart)
+cc-proxy auto                         # Priority-order automatic failover
+cc-proxy reset [id]                   # Clear cooldowns and token caches immediately
+cc-proxy reload                       # Hot-reload ~/.config/cc-proxy/config.json
+cc-proxy test [id]                    # Send a minimal probe to verify each upstream
+cc-proxy logs [-f]                    # Inspect proxy logs (macOS LaunchAgent)
+cc-proxy start|stop|restart           # Control macOS LaunchAgent service
 ```
 
 ---

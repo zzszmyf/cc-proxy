@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 /**
- * cc-proxy: Zero-dependency Anthropic Messages failover proxy for Claude Code.
+ * cc-proxy: Zero-dependency Anthropic Messages failover & smart cost-optimal proxy for Claude Code.
  * Primary: OpenCode Go (via opencode-console dynamic token or static key)
  * Fallback: DeepSeek Official Anthropic-compatible API (or any ordered pool)
+ *
+ * v2 Smart Scheduler: All-Flash Online Knapsack + 3-Window PID Shadow-Price Controller
+ * + Warm-Cache Session Stickiness + Zero-Buffer SSE Usage & Cache Telemetry + Fake-200 Guard.
  */
 
 import http from "node:http";
@@ -10,9 +13,10 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFile, spawn } from "node:child_process";
-import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import { UsageLedger } from "./ledger.mjs";
+import { SmartScheduler } from "./scheduler.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -102,6 +106,30 @@ function parseRetryAfterSeconds(headers) {
   return null;
 }
 
+function parseNextCstClockMs(hhmm, nowMs = Date.now()) {
+  const m = String(hhmm || "").match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const targetH = Number(m[1]);
+  const targetM = Number(m[2]);
+  if (targetH > 23 || targetM > 59) return null;
+  const cstNow = new Date(nowMs + 8 * 3600_000);
+  let targetUtc =
+    Date.UTC(
+      cstNow.getUTCFullYear(),
+      cstNow.getUTCMonth(),
+      cstNow.getUTCDate(),
+      targetH,
+      targetM,
+      0,
+      0
+    ) -
+    8 * 3600_000;
+  if (targetUtc <= nowMs) {
+    targetUtc += 24 * 3600_000;
+  }
+  return targetUtc;
+}
+
 function maskKey(k) {
   if (!k || k.length < 8) return k ? "***" : "(empty)";
   return `${k.slice(0, 6)}...${k.slice(-4)}`;
@@ -134,10 +162,126 @@ function sendMacNotification(title, message) {
   child.unref();
 }
 
+/**
+ * Lightweight zero-buffer SSE usage extractor.
+ * Feeds UTF-8 text incrementally and captures Anthropic usage fields from
+ * message_start / message_delta as well as optional opencode.allowance.
+ */
+function createSseUsageSniffer() {
+  let remainder = "";
+  let currentEvent = "";
+  const usage = {
+    input_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    output_tokens: 0,
+  };
+  let explicitGoAllowanceUsd = null;
+  let sawValidFrame = false;
+  let firstErrorMessage = null;
+
+  function processEventBlock(block) {
+    let eventName = "";
+    const dataLines = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith("event:")) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trim());
+      }
+    }
+    if (!eventName && dataLines.length === 0) return;
+    const dataStr = dataLines.join("\n");
+    if (!dataStr || dataStr === "[DONE]") return;
+
+    try {
+      const obj = JSON.parse(dataStr);
+      if (eventName === "error" || obj.type === "error") {
+        if (!sawValidFrame && !firstErrorMessage) {
+          firstErrorMessage =
+            obj.error?.message || obj.message || dataStr.slice(0, 200);
+        }
+        return;
+      }
+
+      sawValidFrame = true;
+
+      const u = obj.message?.usage || obj.usage;
+      if (u && typeof u === "object") {
+        if (Number.isFinite(Number(u.input_tokens))) {
+          usage.input_tokens = Math.max(usage.input_tokens, Number(u.input_tokens));
+        }
+        if (Number.isFinite(Number(u.cache_read_input_tokens))) {
+          usage.cache_read_input_tokens = Math.max(
+            usage.cache_read_input_tokens,
+            Number(u.cache_read_input_tokens)
+          );
+        }
+        if (Number.isFinite(Number(u.cache_creation_input_tokens))) {
+          usage.cache_creation_input_tokens = Math.max(
+            usage.cache_creation_input_tokens,
+            Number(u.cache_creation_input_tokens)
+          );
+        }
+        if (Number.isFinite(Number(u.output_tokens))) {
+          usage.output_tokens = Math.max(
+            usage.output_tokens,
+            Number(u.output_tokens)
+          );
+        }
+      }
+
+      const ocAllowance =
+        obj.opencode?.allowance ??
+        obj.message?.opencode?.allowance ??
+        obj.usage?.cost;
+      if (Number.isFinite(Number(ocAllowance)) && Number(ocAllowance) >= 0) {
+        explicitGoAllowanceUsd = Number(ocAllowance);
+      }
+    } catch {
+      // Non-JSON SSE data line (ignore safely)
+      if (eventName && eventName !== "error" && eventName !== "ping") {
+        sawValidFrame = true;
+      }
+    }
+    currentEvent = eventName || currentEvent;
+  }
+
+  return {
+    feed(text) {
+      remainder += text;
+      let idx;
+      while ((idx = remainder.search(/\r?\n\r?\n/)) !== -1) {
+        const sepMatch = remainder.slice(idx).match(/^\r?\n\r?\n/);
+        const sepLen = sepMatch ? sepMatch[0].length : 2;
+        const block = remainder.slice(0, idx);
+        remainder = remainder.slice(idx + sepLen);
+        processEventBlock(block);
+      }
+    },
+    flush() {
+      if (remainder.trim()) {
+        processEventBlock(remainder);
+        remainder = "";
+      }
+    },
+    getState() {
+      return {
+        sawValidFrame,
+        firstErrorMessage,
+        usage,
+        explicitGoAllowanceUsd,
+      };
+    },
+  };
+}
+
 export class CCProxy {
   constructor(configPath = DEFAULT_CONFIG_PATH, options = {}) {
     this.configPath = configPath;
     this.notifyFn = options.notifyFn || sendMacNotification;
+    this.nowFn = options.nowFn || (() => Date.now());
+    this.ledgerStatePath = options.ledgerStatePath; // undefined -> default disk path, null -> in-memory
     this.config = null;
     this.states = new Map();
     this.tokenCache = new Map();
@@ -145,8 +289,11 @@ export class CCProxy {
     this.pinnedUpstreamId = null;
     this.lastActiveUpstreamId = null;
     this.lastNotifyAt = 0;
+    this.budgetNotifiedDate = null;
     this.recentEvents = [];
-    this.startedAt = Date.now();
+    this.startedAt = this.nowFn();
+    this.ledger = null;
+    this.scheduler = null;
     this.loadConfig();
   }
 
@@ -166,6 +313,7 @@ export class CCProxy {
       ttfbTimeoutMs: Number(parsed.ttfbTimeoutMs || DEFAULT_TTFB_TIMEOUT_MS),
       cooldown429Sec: parsed.cooldown429Sec || DEFAULT_COOLDOWN_429_SEC,
       cooldown5xxSec: parsed.cooldown5xxSec || DEFAULT_COOLDOWN_5XX_SEC,
+      scheduler: parsed.scheduler || null,
       upstreams: sorted.map((u) => ({
         ...u,
         enabled: u.enabled !== false,
@@ -198,6 +346,77 @@ export class CCProxy {
     if (this.pinnedUpstreamId && !validIds.has(this.pinnedUpstreamId)) {
       this.pinnedUpstreamId = null;
     }
+
+    const schedCfg = this.config.scheduler || {};
+    const primaryId = schedCfg.primaryId || this.config.upstreams[0]?.id || "opencode-go";
+    const fallbackId =
+      schedCfg.fallbackId || this.config.upstreams[1]?.id || "deepseek-official";
+
+    if (!this.ledger) {
+      this.ledger = new UsageLedger({
+        statePath:
+          this.ledgerStatePath !== undefined
+            ? this.ledgerStatePath
+            : schedCfg.statePath,
+        nowFn: this.nowFn,
+        cnHolidays: schedCfg.cnHolidays || [],
+        billingDay: schedCfg.billingDay || 1,
+        monthlyQuotaUsd: schedCfg.monthlyQuotaUsd || 100,
+        weekQuotaUsd: schedCfg.weekQuotaUsd,
+        fiveHourQuotaUsd: schedCfg.fiveHourQuotaUsd,
+        primaryId,
+        fallbackId,
+      });
+    } else {
+      this.ledger.cnHolidays = new Set(schedCfg.cnHolidays || []);
+      this.ledger.billingDay = Number(schedCfg.billingDay || 1);
+      this.ledger.monthlyQuotaUsd = Number(schedCfg.monthlyQuotaUsd || 100);
+      this.ledger.weekQuotaUsd = Number(
+        schedCfg.weekQuotaUsd || this.ledger.monthlyQuotaUsd * 0.5
+      );
+      this.ledger.fiveHourQuotaUsd = Number(
+        schedCfg.fiveHourQuotaUsd || this.ledger.monthlyQuotaUsd * 0.2
+      );
+    }
+
+    const prevMode = this.scheduler?.mode;
+    const prevSleepUntil = this.scheduler?.sleepUntilMs;
+    const prevSessions = this.scheduler?.sessions;
+
+    // Default to "auto" when scheduler block is omitted (preserves strict v1 behavior)
+    const defaultMode =
+      schedCfg.mode || (parsed.scheduler ? "smart" : "auto");
+
+    this.scheduler = new SmartScheduler(this.ledger, {
+      nowFn: this.nowFn,
+      primaryId,
+      fallbackId,
+      defaultMode,
+      stickyTtlSec: schedCfg.stickyTtlSec,
+      baseThresholdCnyPerUsd: schedCfg.baseThresholdCnyPerUsd,
+      hardAdmitRatio: schedCfg.hardAdmitRatio,
+      expiryDrainHours: schedCfg.expiryDrainHours,
+      expiryDrainRatio: schedCfg.expiryDrainRatio,
+      targetCapRatio: schedCfg.targetCapRatio,
+      fiveHourTargetRatio: schedCfg.fiveHourTargetRatio,
+      sleepWindowStart: schedCfg.sleepWindowStart,
+      sleepWindowEnd: schedCfg.sleepWindowEnd,
+      longSessionBytesThreshold: schedCfg.longSessionBytesThreshold,
+      longSessionTurnsThreshold: schedCfg.longSessionTurnsThreshold,
+      dailyBudgetCny: schedCfg.dailyBudgetCny,
+      cnHolidays: schedCfg.cnHolidays || [],
+      pid5h: schedCfg.pid5h,
+      pidWeek: schedCfg.pidWeek,
+      pidMonth: schedCfg.pidMonth,
+    });
+
+    if (prevMode) {
+      this.scheduler.mode = prevMode;
+      this.scheduler.sleepUntilMs = prevSleepUntil;
+    }
+    if (prevSessions) {
+      this.scheduler.sessions = prevSessions;
+    }
   }
 
   recordEvent(evt) {
@@ -209,13 +428,35 @@ export class CCProxy {
 
   maybeNotify(title, message, force = false) {
     if (!this.config.notifyOnFailover) return;
-    const now = Date.now();
+    const now = this.nowFn();
     if (!force && now - this.lastNotifyAt < 30_000) return;
     this.lastNotifyAt = now;
     try {
       this.notifyFn(title, message);
     } catch {
       // ignore notification errors
+    }
+  }
+
+  maybeCheckDailyBudget() {
+    const budget = this.scheduler?.config?.dailyBudgetCny;
+    if (!budget || budget <= 0) return;
+    const snap = this.ledger.getSummary(this.nowFn());
+    if (
+      snap.today.dsCashCny >= budget &&
+      this.budgetNotifiedDate !== snap.todayDate
+    ) {
+      this.budgetNotifiedDate = snap.todayDate;
+      this.recordEvent({
+        type: "daily_budget_alert",
+        spentCny: Number(snap.today.dsCashCny.toFixed(2)),
+        budgetCny: budget,
+      });
+      this.maybeNotify(
+        "cc-proxy 今日按量预算提醒",
+        `DeepSeek 官方今日已花费 ¥${snap.today.dsCashCny.toFixed(2)}（阈值 ¥${budget}）`,
+        true
+      );
     }
   }
 
@@ -249,7 +490,7 @@ export class CCProxy {
         !forceRefresh &&
         cached &&
         cached.token &&
-        Date.now() < cached.expiresAt - 60_000
+        this.nowFn() < cached.expiresAt - 60_000
       ) {
         return cached.token;
       }
@@ -275,7 +516,7 @@ export class CCProxy {
       }
       this.tokenCache.set(upstream.id, {
         token,
-        expiresAt: Date.now() + ttlMs,
+        expiresAt: this.nowFn() + ttlMs,
       });
       return token;
     }
@@ -302,14 +543,14 @@ export class CCProxy {
     return incomingModel;
   }
 
-  getOrderedCandidates() {
+  partitionUpstreams() {
     const enabled = this.config.upstreams.filter((u) => u.enabled);
     if (this.pinnedUpstreamId) {
       const pinned = enabled.find((u) => u.id === this.pinnedUpstreamId);
-      if (pinned) return [pinned];
+      if (pinned) return { ready: [pinned], cooling: [], pinned: true };
     }
 
-    const now = Date.now();
+    const now = this.nowFn();
     const ready = [];
     const cooling = [];
     for (const u of enabled) {
@@ -321,23 +562,26 @@ export class CCProxy {
       }
     }
 
-    if (ready.length > 0) {
-      return ready;
-    }
-
     cooling.sort((a, b) => a.cooldownUntil - b.cooldownUntil);
-    return cooling.map((x) => x.u);
+    return { ready, cooling: cooling.map((x) => x.u), pinned: false };
   }
 
   markCooldown(upstream, status, reason, retryAfterSec = null) {
     const st = this.states.get(upstream.id);
     if (!st) return;
+    const now = this.nowFn();
     st.consecutiveFailures += 1;
-    st.lastFailureAt = Date.now();
+    st.lastFailureAt = now;
     st.lastStatus = status;
     st.lastError = reason;
     st.failures += 1;
-    if (status === 429) st.rateLimits += 1;
+    if (status === 429) {
+      st.rateLimits += 1;
+      const cal = this.ledger.calibrateFromRateLimit(upstream.id, reason, now);
+      if (cal) {
+        logInfo(`Calibrated ${upstream.id} ledger from 429 limit`, cal);
+      }
+    }
 
     let cooldownSec;
     if (retryAfterSec && retryAfterSec > 0) {
@@ -358,7 +602,7 @@ export class CCProxy {
         ladder[Math.min(st.consecutiveFailures - 1, ladder.length - 1)];
     }
 
-    st.cooldownUntil = Date.now() + cooldownSec * 1000;
+    st.cooldownUntil = now + cooldownSec * 1000;
     logWarn(`Upstream ${upstream.id} entering cooldown`, {
       status,
       cooldownSec,
@@ -374,7 +618,7 @@ export class CCProxy {
     st.cooldownUntil = 0;
     st.lastStatus = 200;
     st.lastError = null;
-    st.lastSuccessAt = Date.now();
+    st.lastSuccessAt = this.nowFn();
     st.successes += 1;
 
     const prev = this.lastActiveUpstreamId;
@@ -386,15 +630,15 @@ export class CCProxy {
         logInfo(`Recovered back to primary upstream: ${upstream.id}`);
         this.recordEvent({ type: "recovered", from: prev, to: upstream.id });
         this.maybeNotify(
-          "cc-proxy recovered",
-          `Switched back to ${upstream.label || upstream.id}`
+          "cc-proxy 已切回主力",
+          `当前路由至 ${upstream.label || upstream.id}`
         );
       } else {
         logWarn(`Switched active upstream: ${prev} -> ${upstream.id}`);
         this.recordEvent({ type: "switched", from: prev, to: upstream.id });
         this.maybeNotify(
-          "cc-proxy failover",
-          `${prev} rate-limited/unavailable, now using ${upstream.label || upstream.id}`
+          "cc-proxy 已切换通道",
+          `${prev} -> ${upstream.label || upstream.id}`
         );
       }
     } else if (wasRecovered) {
@@ -406,7 +650,8 @@ export class CCProxy {
     reqHeaders,
     upstream,
     token,
-    stripContentEncoding = false
+    stripContentEncoding = false,
+    sessionKey = null
   ) {
     const out = new Headers();
     const stripPrefixes = (upstream.stripHeaderPrefixes || []).map((p) =>
@@ -438,7 +683,10 @@ export class CCProxy {
       !out.has("x-opencode-session") &&
       !out.has("x-claude-code-session-id")
     ) {
-      out.set("x-opencode-session", "ses_cc_proxy_default");
+      out.set(
+        "x-opencode-session",
+        this.scheduler.deriveOpenCodeSessionId(sessionKey)
+      );
     }
 
     const authHeader = (upstream.auth?.header || "bearer").toLowerCase();
@@ -477,7 +725,25 @@ export class CCProxy {
     return { buf: rawBuffer, decoded: false };
   }
 
-  rewriteBodyForUpstream(rawBuffer, contentType, contentEncoding, upstream) {
+  parseIncomingJson(rawBuffer, contentType, contentEncoding) {
+    if (
+      !rawBuffer ||
+      rawBuffer.length === 0 ||
+      !contentType ||
+      !contentType.toLowerCase().includes("application/json")
+    ) {
+      return { parsedJson: null, decodedBuf: rawBuffer, decoded: false };
+    }
+    const { buf, decoded } = this.decodeRequestBuffer(rawBuffer, contentEncoding);
+    try {
+      const parsedJson = JSON.parse(buf.toString("utf8"));
+      return { parsedJson, decodedBuf: buf, decoded };
+    } catch {
+      return { parsedJson: null, decodedBuf: rawBuffer, decoded: false };
+    }
+  }
+
+  rewriteBodyForUpstream(rawBuffer, parsedInfo, upstream) {
     if (!rawBuffer || rawBuffer.length === 0) {
       return {
         body: undefined,
@@ -486,10 +752,8 @@ export class CCProxy {
         stripContentEncoding: false,
       };
     }
-    if (
-      !contentType ||
-      !contentType.toLowerCase().includes("application/json")
-    ) {
+    const { parsedJson, decodedBuf, decoded } = parsedInfo;
+    if (!parsedJson || typeof parsedJson !== "object") {
       return {
         body: rawBuffer,
         incomingModel: null,
@@ -497,37 +761,28 @@ export class CCProxy {
         stripContentEncoding: false,
       };
     }
-    const { buf, decoded } = this.decodeRequestBuffer(
-      rawBuffer,
-      contentEncoding
-    );
-    try {
-      const json = JSON.parse(buf.toString("utf8"));
-      const incomingModel = typeof json.model === "string" ? json.model : null;
-      const mappedModel = this.mapModel(upstream, incomingModel);
-      if (incomingModel && mappedModel && mappedModel !== incomingModel) {
-        json.model = mappedModel;
-        return {
-          body: Buffer.from(JSON.stringify(json), "utf8"),
-          incomingModel,
-          mappedModel,
-          stripContentEncoding: decoded,
-        };
-      }
+
+    const incomingModel =
+      typeof parsedJson.model === "string" ? parsedJson.model : null;
+    const mappedModel = this.mapModel(upstream, incomingModel);
+
+    if (incomingModel && mappedModel && mappedModel !== incomingModel) {
+      const cloned = { ...parsedJson, model: mappedModel };
       return {
-        body: decoded ? buf : rawBuffer,
+        body: Buffer.from(JSON.stringify(cloned), "utf8"),
         incomingModel,
-        mappedModel: incomingModel,
+        mappedModel,
         stripContentEncoding: decoded,
       };
-    } catch {
-      return {
-        body: rawBuffer,
-        incomingModel: null,
-        mappedModel: null,
-        stripContentEncoding: false,
-      };
     }
+
+    // Zero-reencode fast path when model does not change
+    return {
+      body: decoded ? decodedBuf : rawBuffer,
+      incomingModel,
+      mappedModel: incomingModel,
+      stripContentEncoding: decoded,
+    };
   }
 
   shouldFailoverStatus(status, bodySnippet, reqPath, upstream) {
@@ -557,10 +812,67 @@ export class CCProxy {
     return false;
   }
 
+  /**
+   * Peek the first SSE event before committing HTTP 200 to the client so
+   * "fake 200 + event: error" or immediate EOF can failover cleanly.
+   */
+  async peekFirstSseFrame(upstreamRes) {
+    const reader = upstreamRes.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const sniffer = createSseUsageSniffer();
+    const bufferedChunks = [];
+    let bufferedBytes = 0;
+
+    try {
+      while (bufferedBytes < 64 * 1024) {
+        const { done, value } = await reader.read();
+        if (done) {
+          sniffer.flush();
+          const st = sniffer.getState();
+          if (st.firstErrorMessage) {
+            return {
+              ok: false,
+              reason: `fake_200_sse_error: ${st.firstErrorMessage}`,
+            };
+          }
+          if (!st.sawValidFrame && bufferedBytes === 0) {
+            return { ok: false, reason: "fake_200_empty_stream" };
+          }
+          return { ok: true, reader, decoder, sniffer, bufferedChunks, done: true };
+        }
+
+        const chunkBuf = Buffer.from(value);
+        bufferedChunks.push(chunkBuf);
+        bufferedBytes += chunkBuf.length;
+        sniffer.feed(decoder.decode(chunkBuf, { stream: true }));
+        const st = sniffer.getState();
+
+        if (st.firstErrorMessage) {
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            reason: `fake_200_sse_error: ${st.firstErrorMessage}`,
+          };
+        }
+        if (st.sawValidFrame) {
+          return { ok: true, reader, decoder, sniffer, bufferedChunks, done: false };
+        }
+      }
+
+      // Passed 64KB without explicit error frame -> commit stream
+      return { ok: true, reader, decoder, sniffer, bufferedChunks, done: false };
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      return { ok: false, reason: `sse_peek_error: ${err.message}` };
+    }
+  }
+
   async attemptUpstream(
     upstream,
     req,
     rawBuffer,
+    parsedInfo,
+    sessionKey,
     clientSignal,
     authRetried = false
   ) {
@@ -590,17 +902,13 @@ export class CCProxy {
 
     const targetUrl = `${upstream.baseUrl}${req.url}`;
     const { body, incomingModel, mappedModel, stripContentEncoding } =
-      this.rewriteBodyForUpstream(
-        rawBuffer,
-        req.headers["content-type"],
-        req.headers["content-encoding"],
-        upstream
-      );
+      this.rewriteBodyForUpstream(rawBuffer, parsedInfo, upstream);
     const headers = this.buildForwardHeaders(
       req.headers,
       upstream,
       token,
-      stripContentEncoding
+      stripContentEncoding,
+      sessionKey
     );
 
     const controller = new AbortController();
@@ -634,8 +942,42 @@ export class CCProxy {
       clearTimeout(timer);
 
       if (res.ok) {
+        const respCt = (res.headers.get("content-type") || "").toLowerCase();
+        if (respCt.includes("text/event-stream") && res.body) {
+          const peek = await this.peekFirstSseFrame(res);
+          if (!peek.ok) {
+            if (clientSignal) {
+              clientSignal.removeEventListener("abort", onClientAbort);
+            }
+            return {
+              ok: false,
+              failover: true,
+              status: 502,
+              reason: peek.reason,
+              upstream,
+              incomingModel,
+              mappedModel,
+            };
+          }
+          return {
+            ok: true,
+            isSse: true,
+            ssePeek: peek,
+            res,
+            upstream,
+            incomingModel,
+            mappedModel,
+            cleanup: () => {
+              if (clientSignal) {
+                clientSignal.removeEventListener("abort", onClientAbort);
+              }
+            },
+          };
+        }
+
         return {
           ok: true,
+          isSse: false,
           res,
           upstream,
           incomingModel,
@@ -660,7 +1002,15 @@ export class CCProxy {
           clientSignal.removeEventListener("abort", onClientAbort);
         }
         logWarn(`Got 401 from ${upstream.id}, refreshing command token once`);
-        return this.attemptUpstream(upstream, req, rawBuffer, clientSignal, true);
+        return this.attemptUpstream(
+          upstream,
+          req,
+          rawBuffer,
+          parsedInfo,
+          sessionKey,
+          clientSignal,
+          true
+        );
       }
 
       const retryAfterSec = parseRetryAfterSeconds(res.headers);
@@ -708,12 +1058,26 @@ export class CCProxy {
   }
 
   async handleProxyRequest(req, res) {
-    const startedAt = Date.now();
+    const startedAt = this.nowFn();
     const chunks = [];
     for await (const chunk of req) {
       chunks.push(chunk);
     }
     const rawBuffer = Buffer.concat(chunks);
+
+    const parsedInfo = this.parseIncomingJson(
+      rawBuffer,
+      req.headers["content-type"],
+      req.headers["content-encoding"]
+    );
+    const incomingModel =
+      typeof parsedInfo.parsedJson?.model === "string"
+        ? parsedInfo.parsedJson.model
+        : null;
+    const sessionKey = this.scheduler.extractSessionKey(
+      req.headers,
+      parsedInfo.parsedJson
+    );
 
     const clientController = new AbortController();
     res.on("close", () => {
@@ -722,7 +1086,24 @@ export class CCProxy {
       }
     });
 
-    const candidates = this.getOrderedCandidates();
+    const { ready, cooling, pinned } = this.partitionUpstreams();
+    let candidates;
+    let routeReason = "pinned";
+    if (pinned) {
+      candidates = ready;
+    } else {
+      const decision = this.scheduler.decide({
+        readyUpstreams: ready,
+        coolingUpstreams: cooling,
+        sessionKey,
+        bodyBytes: parsedInfo.decodedBuf?.length || rawBuffer.length,
+        incomingModel,
+        nowMs: startedAt,
+      });
+      candidates = decision.ordered;
+      routeReason = decision.reason;
+    }
+
     if (candidates.length === 0) {
       res.writeHead(503, { "content-type": "application/json" });
       res.end(
@@ -742,6 +1123,8 @@ export class CCProxy {
         upstream,
         req,
         rawBuffer,
+        parsedInfo,
+        sessionKey,
         clientController.signal
       );
 
@@ -751,6 +1134,13 @@ export class CCProxy {
 
       if (attempt.ok) {
         this.markSuccess(upstream);
+        const { cacheBreak } = this.scheduler.recordServed(
+          sessionKey,
+          upstream.id,
+          parsedInfo.decodedBuf?.length || rawBuffer.length,
+          this.nowFn()
+        );
+
         const respHeaders = {};
         for (const [k, v] of attempt.res.headers.entries()) {
           const lower = k.toLowerCase();
@@ -760,23 +1150,76 @@ export class CCProxy {
           respHeaders[k] = v;
         }
         respHeaders["x-cc-proxy-upstream"] = upstream.id;
+        respHeaders["x-cc-proxy-route"] = routeReason;
         if (attempt.mappedModel) {
           respHeaders["x-cc-proxy-model"] = attempt.mappedModel;
         }
         res.writeHead(attempt.res.status, respHeaders);
 
-        if (attempt.res.body) {
-          const nodeStream = Readable.fromWeb(attempt.res.body);
-          nodeStream.on("error", (err) => {
+        if (attempt.isSse && attempt.ssePeek) {
+          const { reader, decoder, sniffer, bufferedChunks, done } =
+            attempt.ssePeek;
+          try {
+            for (const buf of bufferedChunks) {
+              if (!res.writableEnded) res.write(buf);
+            }
+            if (!done) {
+              while (true) {
+                const { done: streamDone, value } = await reader.read();
+                if (streamDone) break;
+                const buf = Buffer.from(value);
+                sniffer.feed(decoder.decode(buf, { stream: true }));
+                if (!res.writableEnded) res.write(buf);
+              }
+            }
+            sniffer.feed(decoder.decode());
+            sniffer.flush();
+            const st = sniffer.getState();
+            if (
+              st.usage.input_tokens > 0 ||
+              st.usage.cache_read_input_tokens > 0 ||
+              st.usage.output_tokens > 0
+            ) {
+              this.ledger.recordUsage(
+                upstream.id,
+                st.usage,
+                this.nowFn(),
+                st.explicitGoAllowanceUsd
+              );
+              this.maybeCheckDailyBudget();
+            }
+          } catch (err) {
             logWarn(`Stream interrupted on ${upstream.id}`, {
               error: err.message,
             });
-            if (!res.writableEnded) res.end();
-          });
-          nodeStream.on("end", () => {
+          } finally {
             attempt.cleanup?.();
-          });
-          nodeStream.pipe(res);
+            if (!res.writableEnded) res.end();
+          }
+        } else if (attempt.res.body) {
+          const buf = Buffer.from(await attempt.res.arrayBuffer());
+          attempt.cleanup?.();
+          if (!res.writableEnded) res.end(buf);
+          try {
+            const respCt = (
+              attempt.res.headers.get("content-type") || ""
+            ).toLowerCase();
+            if (respCt.includes("application/json")) {
+              const json = JSON.parse(buf.toString("utf8"));
+              if (json?.usage) {
+                const explicitAllowance = json.opencode?.allowance ?? null;
+                this.ledger.recordUsage(
+                  upstream.id,
+                  json.usage,
+                  this.nowFn(),
+                  explicitAllowance
+                );
+                this.maybeCheckDailyBudget();
+              }
+            }
+          } catch {
+            // ignore usage parse error
+          }
         } else {
           attempt.cleanup?.();
           res.end();
@@ -788,8 +1231,10 @@ export class CCProxy {
           mappedModel: attempt.mappedModel,
           bodyBytes: rawBuffer.length,
           encoding: req.headers["content-encoding"] || "plain",
-          ttfbMs: Date.now() - startedAt,
+          ttfbMs: this.nowFn() - startedAt,
+          route: routeReason,
           failover: i > 0,
+          cacheBreak,
         });
         return;
       }
@@ -873,15 +1318,17 @@ export class CCProxy {
   }
 
   getStatusSnapshot() {
-    const now = Date.now();
+    const now = this.nowFn();
+    const sched = this.scheduler.getSnapshot(now);
     return {
       ok: true,
       pid: process.pid,
       uptimeSec: Math.floor((now - this.startedAt) / 1000),
       configPath: this.configPath,
-      mode: this.pinnedUpstreamId ? "pinned" : "auto",
+      mode: this.pinnedUpstreamId ? "pinned" : sched.mode,
       pinnedUpstreamId: this.pinnedUpstreamId,
       lastActiveUpstreamId: this.lastActiveUpstreamId,
+      scheduler: sched,
       upstreams: this.config.upstreams.map((u) => {
         const st = this.states.get(u.id);
         const cooldownRemainingSec =
@@ -913,6 +1360,7 @@ export class CCProxy {
           failoversFrom: st?.failoversFrom || 0,
           lastStatus: st?.lastStatus || null,
           lastError: st?.lastError ? String(st.lastError).slice(0, 160) : null,
+          telemetry: sched.ledger.upstreams[u.id] || null,
         };
       }),
       recentEvents: this.recentEvents.slice(-15),
@@ -932,7 +1380,9 @@ export class CCProxy {
     if (req.method === "GET" && url.pathname === "/_cc_proxy/health") {
       return sendJson(200, {
         ok: true,
-        mode: this.pinnedUpstreamId ? "pinned" : "auto",
+        mode: this.pinnedUpstreamId
+          ? "pinned"
+          : this.scheduler.getEffectiveMode(),
         pinnedUpstreamId: this.pinnedUpstreamId,
         lastActiveUpstreamId: this.lastActiveUpstreamId,
       });
@@ -956,13 +1406,16 @@ export class CCProxy {
 
       if (url.pathname === "/_cc_proxy/pin") {
         const id = body.id;
-        if (!id || id === "auto") {
+        if (!id || id === "auto" || id === "smart") {
           this.pinnedUpstreamId = null;
-          this.recordEvent({ type: "mode_auto" });
-          logInfo("Switched mode to auto failover");
+          if (id === "smart" || id === "auto") {
+            this.scheduler.setMode(id);
+          }
+          this.recordEvent({ type: `mode_${this.scheduler.mode}` });
+          logInfo(`Switched mode to ${this.scheduler.mode}`);
           return sendJson(200, {
             ok: true,
-            mode: "auto",
+            mode: this.scheduler.mode,
             pinnedUpstreamId: null,
           });
         }
@@ -985,6 +1438,61 @@ export class CCProxy {
         this.recordEvent({ type: "mode_pin", id });
         logInfo(`Pinned active upstream to ${id}`);
         return sendJson(200, { ok: true, mode: "pinned", pinnedUpstreamId: id });
+      }
+
+      if (url.pathname === "/_cc_proxy/mode") {
+        const targetMode = body.mode;
+        if (!["smart", "sleep", "auto"].includes(targetMode)) {
+          return sendJson(400, {
+            ok: false,
+            error: 'mode must be "smart", "sleep", or "auto"',
+          });
+        }
+        this.pinnedUpstreamId = null;
+        let untilMs = null;
+        if (targetMode === "sleep" && body.until) {
+          untilMs = parseNextCstClockMs(body.until, this.nowFn());
+          if (!untilMs) {
+            return sendJson(400, {
+              ok: false,
+              error: 'Invalid "until" time; expected HH:MM (CST), e.g. "08:30"',
+            });
+          }
+        }
+        this.scheduler.setMode(targetMode, { untilMs });
+        this.recordEvent({
+          type: "mode_change",
+          mode: targetMode,
+          ...(body.until ? { until: body.until } : {}),
+        });
+        logInfo(`Scheduler mode changed to ${targetMode}`, {
+          until: body.until || null,
+        });
+        return sendJson(200, {
+          ok: true,
+          mode: targetMode,
+          sleepUntilMs: untilMs,
+        });
+      }
+
+      if (url.pathname === "/_cc_proxy/quota") {
+        this.ledger.setQuotaPercentages(
+          {
+            fiveHourPct: body.fiveHourPct,
+            weekPct: body.weekPct,
+            monthPct: body.monthPct,
+          },
+          this.nowFn()
+        );
+        const snap = this.scheduler.getSnapshot(this.nowFn());
+        this.recordEvent({
+          type: "quota_calibrated",
+          fiveHourPct: snap.pid.windows.fiveHour.usedPct,
+          weekPct: snap.pid.windows.week.usedPct,
+          monthPct: snap.pid.windows.month.usedPct,
+        });
+        logInfo("Calibrated OpenCode Go quota percentages", snap.pid.windows);
+        return sendJson(200, { ok: true, pid: snap.pid });
       }
 
       if (url.pathname === "/_cc_proxy/reset") {
@@ -1065,6 +1573,7 @@ export async function startServer(configPath = DEFAULT_CONFIG_PATH) {
     `cc-proxy listening on http://${proxy.config.host}:${proxy.config.port}`,
     {
       configPath: proxy.configPath,
+      mode: proxy.scheduler.getEffectiveMode(),
       upstreams: proxy.config.upstreams.map((u) => ({
         id: u.id,
         priority: u.priority,

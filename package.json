@@ -26,6 +26,6 @@
   },
   "scripts": {
     "start": "node --use-env-proxy src/server.mjs",
-    "test": "node --test test/proxy.test.mjs"
+    "test": "node --test test/proxy.test.mjs test/scheduler.test.mjs"
   }
 }

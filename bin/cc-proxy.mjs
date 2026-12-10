@@ -200,6 +200,13 @@ ${envXml}
   cmdStart();
 }
 
+function formatTokens(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
+  return String(num);
+}
+
 async function cmdStatus(asJson = false) {
   try {
     const { data } = await localRequest("GET", "/_cc_proxy/status");
@@ -208,27 +215,84 @@ async function cmdStatus(asJson = false) {
       return;
     }
     const { host, port } = readProxyEndpoint();
+    const sched = data.scheduler;
+    const modeLabel =
+      data.mode === "pinned"
+        ? `PINNED -> ${data.pinnedUpstreamId}`
+        : data.mode === "smart"
+          ? "SMART (Knapsack + 3-Window PID)"
+          : data.mode === "sleep"
+            ? `SLEEP -> DeepSeek Official${sched?.sleepUntilMs ? ` (until ${new Date(sched.sleepUntilMs + 8 * 3600_000).toISOString().slice(11, 16)} CST)` : ""}`
+            : "AUTO FAILOVER";
+
     console.log(
       `cc-proxy: RUNNING (http://${host}:${port}, pid=${data.pid}, uptime=${formatDuration(data.uptimeSec)})`
     );
-    console.log(
-      `Mode:     ${data.mode === "pinned" ? `PINNED -> ${data.pinnedUpstreamId}` : "AUTO FAILOVER"}`
-    );
+    console.log(`Mode:     ${modeLabel}`);
     console.log(`Config:   ${data.configPath}`);
+
+    if (sched?.ledger?.time) {
+      const t = sched.ledger.time;
+      const dsTag = t.isDsPeak ? "PEAK 2x" : "OFF-PEAK 0.5x";
+      const goTag = t.isGoPeak ? "PEAK 2x" : "OFF-PEAK 1x";
+      const hh = String(t.cstHour).padStart(2, "0");
+      const mm = String(t.cstMinute).padStart(2, "0");
+      console.log(
+        `Pricing:  ${t.cstDateStr} ${hh}:${mm} CST | DeepSeek: ${dsTag} | OpenCode Go: ${goTag} | Warm sessions: ${sched.activeWarmSessions}`
+      );
+    }
+
+    if (sched?.pid) {
+      const w = sched.pid.windows;
+      console.log("");
+      console.log(
+        `[OpenCode Go Quotas & PID] theta=${sched.pid.effectiveTheta} CNY/$ | guardrail=${sched.pid.guardrail}`
+      );
+      console.log(
+        `  5h:    ${pad(`${w.fiveHour.usedPct}%`, 6)} / target ${pad(`${w.fiveHour.targetPct}%`, 6)} (err=${w.fiveHour.errorPct >= 0 ? "+" : ""}${w.fiveHour.errorPct}%, rem=$${w.fiveHour.remainingUsd}, theta=${w.fiveHour.theta})`
+      );
+      console.log(
+        `  Week:  ${pad(`${w.week.usedPct}%`, 6)} / target ${pad(`${w.week.targetPct}%`, 6)} (err=${w.week.errorPct >= 0 ? "+" : ""}${w.week.errorPct}%, rem=$${w.week.remainingUsd}, theta=${w.week.theta})`
+      );
+      console.log(
+        `  Month: ${pad(`${w.month.usedPct}%`, 6)} / target ${pad(`${w.month.targetPct}%`, 6)} (err=${w.month.errorPct >= 0 ? "+" : ""}${w.month.errorPct}%, rem=$${w.month.remainingUsd}, theta=${w.month.theta})`
+      );
+    }
+
+    if (sched?.ledger?.today) {
+      const td = sched.ledger.today;
+      console.log(
+        `[Today ${sched.ledger.todayDate}] Go quota=$${td.goQuotaUsd.toFixed(4)} | DeepSeek cash=¥${td.dsCashCny.toFixed(4)} | reqs=${td.requests} | cache_breaks=${td.cacheBreaks}`
+      );
+    }
+
     console.log("");
     console.log(
-      `${pad("ID", 20)} ${pad("PRI", 4)} ${pad("STATE", 10)} ${pad("COOLDOWN", 9)} ${pad("REQ/OK/429/SW", 15)} LAST`
+      `${pad("ID", 18)} ${pad("STATE", 10)} ${pad("COOL", 8)} ${pad("CACHE_HIT", 10)} ${pad("HIT/MISS/OUT", 22)} ${pad("REQ/OK/429/SW", 14)} LAST`
     );
-    console.log("-".repeat(82));
+    console.log("-".repeat(98));
     for (const u of data.upstreams) {
       const counts = `${u.requests}/${u.successes}/${u.rateLimits}/${u.failoversFrom}`;
+      const tel = u.telemetry;
+      const cacheStr = tel
+        ? `${tel.ewmaCacheHitRate}%${tel.hitRateSamples === 0 ? "*" : ""}`
+        : "-";
+      const tokStr = tel
+        ? `${formatTokens(tel.totalInputHit)}/${formatTokens(tel.totalInputMiss)}/${formatTokens(tel.totalOutput)}`
+        : "-";
       const last = u.lastError
-        ? `${u.lastStatus || "ERR"}: ${u.lastError.slice(0, 32)}`
+        ? `${u.lastStatus || "ERR"}: ${u.lastError.slice(0, 24)}`
         : u.lastStatus
           ? `HTTP ${u.lastStatus}`
           : "-";
       console.log(
-        `${pad(u.id, 20)} ${pad(u.priority, 4)} ${pad(u.state.toUpperCase(), 10)} ${pad(formatDuration(u.cooldownRemainingSec), 9)} ${pad(counts, 15)} ${last}`
+        `${pad(u.id, 18)} ${pad(u.state.toUpperCase(), 10)} ${pad(formatDuration(u.cooldownRemainingSec), 8)} ${pad(cacheStr, 10)} ${pad(tokStr, 22)} ${pad(counts, 14)} ${last}`
+      );
+    }
+
+    if (sched?.lastDecision) {
+      console.log(
+        `\nLast route: ${sched.lastDecision.chosen} (${sched.lastDecision.reason})`
       );
     }
 
@@ -248,6 +312,67 @@ async function cmdStatus(asJson = false) {
     console.error("Run: cc-proxy serve   (or on macOS: cc-proxy start)");
     process.exit(1);
   }
+}
+
+async function cmdMode(mode, extraArgs = []) {
+  if (!mode || !["smart", "sleep", "auto"].includes(mode)) {
+    console.error("Usage: cc-proxy mode <smart|sleep|auto> [--until HH:MM]");
+    process.exit(1);
+  }
+  let until = null;
+  const untilIdx = extraArgs.indexOf("--until");
+  if (untilIdx !== -1 && extraArgs[untilIdx + 1]) {
+    until = extraArgs[untilIdx + 1];
+  }
+  const { status, data } = await localRequest("POST", "/_cc_proxy/mode", {
+    mode,
+    ...(until ? { until } : {}),
+  });
+  if (status >= 400) {
+    console.error(data.error || JSON.stringify(data));
+    process.exit(1);
+  }
+  if (mode === "sleep") {
+    console.log(
+      `Switched to SLEEP mode (new/cold sessions -> DeepSeek Official)${until ? ` until ${until} CST` : ""}.`
+    );
+  } else if (mode === "smart") {
+    console.log("Switched to SMART mode (Knapsack + 3-Window PID + Warm-Cache Sticky).");
+  } else {
+    console.log("Switched to AUTO FAILOVER mode (strict priority order).");
+  }
+}
+
+async function cmdQuota(args = []) {
+  if (args[0] !== "set") {
+    console.error(
+      "Usage: cc-proxy quota set [--5h <0-100>] [--week <0-100>] [--month <0-100>]"
+    );
+    process.exit(1);
+  }
+  const payload = {};
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === "--5h" && args[i + 1] !== undefined) {
+      payload.fiveHourPct = Number(args[++i]);
+    } else if (args[i] === "--week" && args[i + 1] !== undefined) {
+      payload.weekPct = Number(args[++i]);
+    } else if (args[i] === "--month" && args[i + 1] !== undefined) {
+      payload.monthPct = Number(args[++i]);
+    }
+  }
+  if (Object.keys(payload).length === 0) {
+    console.error("Provide at least one of --5h, --week, or --month.");
+    process.exit(1);
+  }
+  const { status, data } = await localRequest("POST", "/_cc_proxy/quota", payload);
+  if (status >= 400) {
+    console.error(data.error || JSON.stringify(data));
+    process.exit(1);
+  }
+  const w = data.pid.windows;
+  console.log(
+    `Updated OpenCode Go quotas: 5h=${w.fiveHour.usedPct}% | week=${w.week.usedPct}% | month=${w.month.usedPct}% -> theta=${data.pid.effectiveTheta}`
+  );
 }
 
 async function cmdPin(id) {
@@ -393,23 +518,29 @@ async function cmdTestUpstream(targetId) {
 }
 
 function printHelp() {
-  console.log(`cc-proxy — Zero-dependency local failover proxy for Claude Code
+  console.log(`cc-proxy — Zero-dependency smart Knapsack+PID failover proxy for Claude Code
 
 Usage:
-  cc-proxy init                Create ~/.config/cc-proxy/config.json from template
-  cc-proxy serve               Run the proxy in the foreground
-  cc-proxy install-launchd     Install & start macOS launchd background service
-  cc-proxy status [--json]     Show proxy status, cooldowns, and request counts
-  cc-proxy pin <id>            Force all requests to a specific upstream (live, no Claude restart)
-  cc-proxy auto                Resume automatic rate-limit failover
-  cc-proxy reset [id]          Clear cooldown state and token cache
-  cc-proxy reload              Reload ~/.config/cc-proxy/config.json without restarting
-  cc-proxy test [id]           Send a minimal probe to verify upstream connectivity
-  cc-proxy logs [-f]           Show proxy logs (-f to follow)
-  cc-proxy start|stop|restart  Manage the macOS launchd background service`);
+  cc-proxy init                         Create ~/.config/cc-proxy/config.json from template
+  cc-proxy serve                        Run the proxy in the foreground
+  cc-proxy install-launchd              Install & start macOS launchd background service
+  cc-proxy status [--json]              Show quotas, PID theta, cache hit rates & spend
+  cc-proxy mode <smart|sleep|auto> [--until HH:MM]
+                                        Switch scheduler mode (live, no Claude restart)
+  cc-proxy sleep [--until HH:MM]        Shortcut for overnight DeepSeek Official mode
+  cc-proxy smart                        Shortcut for Knapsack + 3-Window PID smart mode
+  cc-proxy quota set [--5h N] [--week N] [--month N]
+                                        Calibrate current OpenCode Go quota usage (%)
+  cc-proxy pin <id>                     Force all requests to a specific upstream
+  cc-proxy auto                         Resume priority-order automatic failover
+  cc-proxy reset [id]                   Clear cooldown state and token cache
+  cc-proxy reload                       Reload ~/.config/cc-proxy/config.json without restarting
+  cc-proxy test [id]                    Send a minimal probe to verify upstream connectivity
+  cc-proxy logs [-f]                    Show proxy logs (-f to follow)
+  cc-proxy start|stop|restart           Manage the macOS launchd background service`);
 }
 
-const [, , cmd = "status", arg1] = process.argv;
+const [, , cmd = "status", arg1, ...restArgs] = process.argv;
 
 switch (cmd) {
   case "init":
@@ -425,12 +556,24 @@ switch (cmd) {
   case "st":
     await cmdStatus(arg1 === "--json");
     break;
+  case "mode":
+    await cmdMode(arg1, restArgs);
+    break;
+  case "smart":
+    await cmdMode("smart");
+    break;
+  case "sleep":
+    await cmdMode("sleep", arg1 ? [arg1, ...restArgs] : []);
+    break;
+  case "quota":
+    await cmdQuota(arg1 ? [arg1, ...restArgs] : []);
+    break;
   case "pin":
   case "use":
     await cmdPin(arg1);
     break;
   case "auto":
-    await cmdPin("auto");
+    await cmdMode("auto");
     break;
   case "reset":
     await cmdReset(arg1);

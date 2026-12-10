@@ -5,6 +5,26 @@
   "ttfbTimeoutMs": 300000,
   "cooldown429Sec": [120, 300, 900, 1800],
   "cooldown5xxSec": [30, 60, 180],
+  "scheduler": {
+    "mode": "smart",
+    "primaryId": "opencode-go",
+    "fallbackId": "deepseek-official",
+    "monthlyQuotaUsd": 100,
+    "weekQuotaUsd": 50,
+    "fiveHourQuotaUsd": 20,
+    "billingDay": 1,
+    "stickyTtlSec": 300,
+    "baseThresholdCnyPerUsd": 4.8,
+    "hardAdmitRatio": 0.92,
+    "expiryDrainHours": 12,
+    "expiryDrainRatio": 0.85,
+    "sleepWindowStart": "23:30",
+    "sleepWindowEnd": "08:30",
+    "longSessionBytesThreshold": 120000,
+    "longSessionTurnsThreshold": 8,
+    "dailyBudgetCny": 20,
+    "cnHolidays": []
+  },
   "upstreams": [
     {
       "id": "opencode-go",
@@ -19,12 +39,20 @@
         "args": ["token", "--json"],
         "header": "x-api-key"
       },
-      "passthroughUnknownModel": true,
+      "passthroughUnknownModel": false,
       "failoverOnUnsupported": true,
       "ensureSessionHeader": true,
       "extraHeaders": {
         "x-opencode-plugin": "opencode-console/0.1.17"
-      }
+      },
+      "modelMap": {
+        "opencode-go/deepseek-v4.1-flash": "opencode-go/deepseek-v4.1-flash",
+        "opencode-go/claude-haiku-5-5": "opencode-go/deepseek-v4.1-flash",
+        "opencode-go/deepseek-v4-pro": "opencode-go/deepseek-v4.1-flash",
+        "deepseek-flash[1m]": "opencode-go/deepseek-v4.1-flash",
+        "deepseek-flash": "opencode-go/deepseek-v4.1-flash"
+      },
+      "fallbackModel": "opencode-go/deepseek-v4.1-flash"
     },
     {
       "id": "deepseek-official",
@@ -42,7 +70,7 @@
         "opencode-go/deepseek-v4.1-flash": "deepseek-flash[1m]",
         "opencode-go/deepseek-v4-flash": "deepseek-flash[1m]",
         "deepseek-v4.1-flash-free": "deepseek-flash[1m]",
-        "opencode-go/deepseek-v4-pro": "deepseek-v4-pro",
+        "opencode-go/deepseek-v4-pro": "deepseek-flash[1m]",
         "opencode-go/claude-haiku-5-5": "deepseek-flash"
       },
       "fallbackModel": "deepseek-flash[1m]"

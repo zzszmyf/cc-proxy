@@ -2,7 +2,7 @@
 
 > Design notes and optimization roadmap for `cc-proxy`, distilled from real-world Claude Code usage (OpenCode Go + DeepSeek Official API) and 2026 open-source / industry research.
 >
-> **Status**: Design & Roadmap document (planned for `v1.1` – `v1.3`, not yet implemented in `src/server.mjs`).
+> **Status**: `v2.0` All-Flash Knapsack + 3-Window PID Scheduler, Warm-Cache Stickiness, Zero-Buffer SSE Telemetry & Fake-200 Guard are now **implemented** (`src/ledger.mjs`, `src/scheduler.mjs`, `src/server.mjs`). Remaining `v2.1+` items (e.g., opt-in cold-cache pruning, persistent HTTP/2 pooling) remain on the roadmap.
 
 ---
 
@@ -140,7 +140,68 @@ Running Claude Code across a subscription gateway (e.g., OpenCode Go with rollin
 
 ---
 
-## 5. References
+## 5. Pricing Research (2026-12) & All-Flash Knapsack + 3-Window PID Model (Implemented in v2.0)
+
+### 5.1 Verified Pricing & Peak / Off-Peak Windows (DeepSeek V4.1 Flash)
+
+Sources verified live via official docs and `https://opencode.ai/inference/go/v1/models` (2026-12-10):
+
+- **Peak hours (2x multiplier)**:
+  - **DeepSeek Official**: Mon–Fri **09:00–12:00, 14:00–18:00 CST** (excluding Chinese statutory holidays).
+  - **OpenCode Go**: Mon–Fri **UTC 01:00–04:00, 06:00–10:00** (= 09:00–12:00, 14:00–18:00 CST), `factor = 2` (does not exempt CN holidays).
+- **Off-peak hours (1x / 50% off)**: All remaining hours — weekday lunch `12:00–14:00`, evenings/nights `18:00–09:00`, and all weekend (plus CN holidays on DeepSeek Official).
+
+| Metric (per 1M tokens, DeepSeek V4.1 Flash) | DeepSeek Official (Off-Peak) | DeepSeek Official (Peak) | OpenCode Go Quota List Price (Off-Peak / Peak) | OpenCode Pay-as-you-go (Promo 60% off / List) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Input (Cache Hit)** | **¥0.02** (~$0.0028) | ¥0.04 (~$0.0056) | $0.003 / $0.006 (~¥0.022 / ¥0.043) | $0.0024 (~¥0.018*) / $0.006 |
+| **Input (Cache Miss)** | **¥1.00** (~$0.139) | ¥2.00 (~$0.278) | $0.15 / $0.30 (~¥1.08 / ¥2.16) | $0.12 (~¥0.90*) / $0.30 |
+| **Output** | **¥4.00** (~$0.556) | ¥8.00 (~$1.111) | $0.60 / $1.20 (~¥4.32 / ¥8.64) | $0.48 (~¥3.62*) / $1.20 |
+| **Effective Subscription Leverage** | Pay-as-you-go (no 5h/weekly cap; 2500 concurrency) | Same | **Go $10/mo -> $100 Flash quota (10% of list = 10x leverage)**; Go Plus $40/mo -> $200 | +4.6% + $0.31 credit top-up fee; promo may end |
+
+*\*Includes OpenCode Console's 4.6% payment processing fee at 1 USD ≈ 7.2 CNY.*
+
+### 5.2 Key Economic Findings
+
+1. **Eliminate the 6.7x Low-Leverage Quota Leak (`claude-haiku-5-5` & `deepseek-v4-pro`)**:
+   - All Go models draw from **one shared monthly percentage bar** (`usage / model_monthly_limit`).
+   - `deepseek-v4.1-flash` has a **$100/mo** allowance (10% effective cost), whereas `claude-haiku-5-5` and `deepseek-v4-pro` only have **$15/mo** (67% effective cost).
+   - Running Claude Code's default Haiku background/subagent tasks on `opencode-go/claude-haiku-5-5` burns **6.67x** as much shared Go percentage per dollar as Flash. Mapping all models to Flash immediately multiplies weekly Go token yield.
+2. **Why Overnight Long-Horizon Tasks Belong on DeepSeek Official**:
+   - DeepSeek Official achieves **97%–99% KV cache hit rates** on continuous autonomous sessions.
+   - A 100-turn overnight session (10M input @ 98% hit + 150K output) costs only **¥1.00 (~$0.14)** off-peak on DeepSeek Official with zero 5h/weekly rate-limit risk.
+   - Running the same overnight job on OpenCode Go risks slamming the 5h 20% cap ($20) mid-sleep, forcing a mid-session failover that breaks the 99% cache (one 200K cold prefill costs ¥0.20 = 50 warm turns).
+3. **Why Not Default to OpenCode Pay-as-you-go (Extra Usage)?**
+   - **Off-peak & overnight**: DeepSeek Official has near-identical unit price without the **4.6% + $0.31** top-up fee, direct domestic low-latency access, 97%–99% rock-solid KV cache, and zero promo-expiration surprise.
+   - **Weekday peak arbitrage (optional 3rd tier)**: While OpenCode's temporary **60% off** flat-rate promo ($0.12/$0.48) is active, it is ~55% cheaper than DeepSeek Official's 2x peak price (¥2/¥8). Users can optionally add OpenCode Pay-as-you-go as a dedicated peak-only upstream, while keeping DeepSeek Official for off-peak/overnight and post-promo safety.
+
+### 5.3 Online Knapsack + 3-Window PID Formulation
+
+- **Value density** per `$1` of OpenCode Go quota consumed:
+  $$\rho_i = \frac{\left(V_i^{\text{DS cash}} - P_{\text{break}}(i)\right) \cdot \gamma_{\text{continuity}}}{W_i^{\text{Go quota}}}$$
+  where $\hat{h}_{ds}$ and $\hat{h}_{go}$ are live EWMA cache hit rates sniffed directly from SSE `usage` frames, and $P_{\text{break}}(i)$ penalizes large long-horizon sessions that risk overflowing the remaining 5h Go cap.
+- **3-Window PID Shadow Price** $\theta(t)$ across `5h` ($20), `week` ($50, resets Mon 00:00 UTC / 08:00 CST), and `month` ($100):
+  - Activity-weighted target progress (sleep hours weighted `0.25` vs daytime `1.0`).
+  - Asymmetric proportional gain (`kp` strong on over-burn, gentler `kpNeg` on under-burn) + anti-windup integral + low-pass filtered derivative.
+  - **Bottleneck fusion**: if *any* window over-burns, tighten immediately using the strictest window; if *all* windows are safely under target, follow the most urgent expiring window (`week`) so unused quota drains cleanly.
+  - **Guardrails**: `98.5%` week/month (`95%` 5h) hard cap reserves remaining quota for already-warm Go sessions; `<12h` to reset with surplus triggers `expiry_drain` ($\theta \to 0$).
+- **Fast / Slow Loop Coupling**:
+  - **Fast loop**: warm sessions (`idle < 300s`) stay locked to their upstream — PID never breaks an active warm cache.
+  - **Decision points**: session start, cold turn (`idle >= 300s`), or side-lane subagent spawn.
+
+### 5.4 7-Day Simulation Results (`test/scheduler.test.mjs`)
+
+Heavy developer workload exceeding Go's $50/week cap (daytime interactive coding + 3 nightly 160-turn long-horizon autonomous sessions, DeepSeek 98.5% vs Go 88% overnight cache hit):
+
+| Metric | Naive Priority Failover (`auto`) | Smart Knapsack + 3-Window PID (`smart`) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **DeepSeek Official Cash Spend** | ¥92.86 | **¥63.59** | **-31.5% (-¥29.27/week)** |
+| **OpenCode Go Weekly Quota Util** | 100.0% ($50.00) | **98.4% ($49.18)** | Near-full utilization |
+| **Hard 429 Interruptions** | 2,798 | **0** | **-100%** |
+| **Mid-Session Cold Cache Penalty** | ¥0.08 | **¥0.00** | Zero cache breaks |
+
+---
+
+## 6. References
 
 - [Claude Code Prompt Caching Documentation](https://code.claude.com/docs/zh-CN/prompt-caching)
 - [DeepSeek API Docs — Claude Code Integration](https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/claude_code/)
